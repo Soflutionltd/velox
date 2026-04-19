@@ -471,7 +471,27 @@ impl Qwen3MLP {
     /// SwiGLU kernel (`silu(gate) * up` in one dispatch) when activation
     /// is `Silu`.
     fn forward_pre_norm(&self, x: &Tensor, ln: &RmsNorm) -> Result<Tensor> {
+        // Default decode path: single-dispatch 2-way fused RMSNorm + gate/up
+        // kernel (`fused_rmsnorm_gate_up_fast_g64`).  Halves the RMSNorm
+        // reduction cost vs two 1-way `fused_rmsnorm_qmv_fast_g64`.
+        // Set `VELOX_FUSED_GATE_UP=0` to fall back to the 1-way path.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        let (gate, up) = if std::env::var("VELOX_FUSED_GATE_UP").ok().as_deref() != Some("0") {
+            if let Some((g, u)) = self.try_fused_gate_up_pre_norm(x, ln)? {
+                (g, u)
+            } else {
+                let g = self.gate_proj.forward_fused_rmsnorm(x, ln)?;
+                let u = self.up_proj.forward_fused_rmsnorm(x, ln)?;
+                (g, u)
+            }
+        } else {
+            let g = self.gate_proj.forward_fused_rmsnorm(x, ln)?;
+            let u = self.up_proj.forward_fused_rmsnorm(x, ln)?;
+            (g, u)
+        };
+        #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
         let gate = self.gate_proj.forward_fused_rmsnorm(x, ln)?;
+        #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
         let up = self.up_proj.forward_fused_rmsnorm(x, ln)?;
         // SwiGLU = silu(gate) * up. On Metal with Silu activation, fold the
         // two elementwise dispatches (apply + mul) into one kernel.
@@ -486,6 +506,66 @@ impl Qwen3MLP {
         #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
         let h = (gate.apply(&self.act_fn)? * up)?;
         self.down_proj.forward(&h)
+    }
+
+    /// Attempt the 2-way fused RMSNorm + gate/up projection kernel.
+    ///
+    /// Returns `Ok(Some((Ygate, Yup)))` when every eligibility check passes,
+    /// `Ok(None)` when the caller should fall back to the chained path.
+    /// Both projections must be 4-bit `QLinear` with matching K, no
+    /// additive bias, group_size=64, and the leading batch dim must be 1.
+    #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+    fn try_fused_gate_up_pre_norm(
+        &self,
+        x_pre_norm: &Tensor,
+        ln: &RmsNorm,
+    ) -> Result<Option<(Tensor, Tensor)>> {
+        use super::metal_kernels::{
+            QMV_FAST_MLX_BLOCK_K, QMV_FAST_MLX_GROUP, QMV_FAST_MLX_ROWS_PER_TG,
+        };
+        let (g, u) = match (&self.gate_proj, &self.up_proj) {
+            (MaybeQLinear::Q(g), MaybeQLinear::Q(u)) => (g, u),
+            _ => return Ok(None),
+        };
+        if g.bias.is_some() || u.bias.is_some() {
+            return Ok(None);
+        }
+        if g.group_size != QMV_FAST_MLX_GROUP || u.group_size != QMV_FAST_MLX_GROUP {
+            return Ok(None);
+        }
+        if g.in_features != u.in_features {
+            return Ok(None);
+        }
+        let kdim = g.in_features;
+        if kdim % QMV_FAST_MLX_BLOCK_K != 0
+            || g.out_features % QMV_FAST_MLX_ROWS_PER_TG != 0
+            || u.out_features % QMV_FAST_MLX_ROWS_PER_TG != 0
+        {
+            return Ok(None);
+        }
+        let original_shape = x_pre_norm.dims().to_vec();
+        let leading: usize = original_shape[..original_shape.len() - 1].iter().product();
+        if leading != 1 {
+            return Ok(None);
+        }
+        let x2d = x_pre_norm.reshape((1, kdim))?.contiguous()?;
+        let (yg, yu) = super::metal_kernels::fused_rmsnorm_gate_up_fast_g64(
+            &x2d,
+            ln.weight(),
+            ln.eps() as f32,
+            &g.qweight,
+            &g.scales,
+            &g.biases,
+            &u.qweight,
+            &u.scales,
+            &u.biases,
+            g.group_size,
+        )?;
+        let mut sg = original_shape.clone();
+        let mut su = original_shape;
+        *sg.last_mut().unwrap() = g.out_features;
+        *su.last_mut().unwrap() = u.out_features;
+        Ok(Some((yg.reshape(sg)?, yu.reshape(su)?)))
     }
 }
 

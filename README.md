@@ -242,6 +242,8 @@ The schema lives in [`proto/velox.proto`](./proto/velox.proto). Generate clients
 **Fusion (Metal decode):** the default decode path on Apple Silicon (`candle-metal`) runs:
 
 - `fused_rmsnorm_qkv_fast_g64`: one dispatch combining RMSNorm + Q/K/V int4 projections (3-way fusion). Set `VELOX_FUSED_QKV=0` to fall back to three 1-way `fused_rmsnorm_qmv_fast_g64` dispatches (A/B comparison only; the 3-way kernel is ~+2% on Qwen3-0.6B-4bit / M2 Max).
+- `fused_rmsnorm_gate_up_fast_g64`: one dispatch combining RMSNorm + `gate_proj` + `up_proj` int4 projections in the MLP block (2-way fusion, reuses the QKV kernel with `n_v=0`). Set `VELOX_FUSED_GATE_UP=0` to opt out.
+- `fused_rmsnorm_rope_decode`: one dispatch combining Qwen3's per-head RMSNorm with RoPE on Q and K (replaces a 4-dispatch chain).
 - `fused_swiglu`: one dispatch for `silu(gate) * up` (replaces a 2-dispatch chain in the MLP block).
 - `DecodeMeta`: per-step decode metadata (offsets, page_ids, slots, block_table, kv_lens) is built **once** per forward and shared across all decoder layers, removing ~5 redundant `Tensor::from_vec` dispatches per layer (~140 dispatches per token for a 28-layer model).
 
@@ -257,7 +259,7 @@ The schema lives in [`proto/velox.proto`](./proto/velox.proto). Generate clients
 4. ☐ **Port `qmm_t_aligned_n_b`** tiled GEMM for prefill (commit 4/6)
 5. ☐ **Port `qmv_quad`** quad-axis dispatch (commit 5/6)
 6. ☐ **Port full MLX dispatcher** + remove opt-in flag (commit 6/6)
-7. 🔄 **Fused decode kernels** — default path uses **3-way `fused_rmsnorm_qkv_fast_g64`** (one dispatch for RMSNorm + Q/K/V), **`fused_swiglu`** (one dispatch for the MLP non-linearity), and a **shared `DecodeMeta`** (one host→device metadata batch instead of N×layers). Single-stream Qwen3-0.6B-4bit / M2 Max: **73.5 tok/s** (vs Ollama 215 tok/s on the same hardware/model). Next: fuse `residual + RMSNorm` into the next projection, then port `qmm_n` for prefill / multi-stream.
+7. 🔄 **Fused decode kernels** — default path uses **3-way `fused_rmsnorm_qkv_fast_g64`** (RMSNorm + Q/K/V), **2-way `fused_rmsnorm_gate_up_fast_g64`** (RMSNorm + gate + up), **`fused_rmsnorm_rope_decode`** (Qwen3 per-head RMSNorm + RoPE on Q/K), **`fused_swiglu`** (MLP non-linearity), and a **shared `DecodeMeta`** (one host→device metadata batch instead of N×layers). Single-stream Qwen3-0.6B-4bit / M2 Max: **75.9 tok/s** (vs Ollama 217 tok/s on the same hardware/model — 2.86× gap, down from ~3.6× pre-fusion). Next: fuse `residual + RMSNorm` into the next projection, then port `qmm_n` for prefill / multi-stream.
 8. ✅ **GPU-side batched argmax** — single sync per step instead of N (greedy fast path), +16% throughput at 16 users
 
 ### Concurrent perf (push the lead further)

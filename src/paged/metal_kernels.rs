@@ -3097,6 +3097,203 @@ pub fn fused_rmsnorm_qkv_fast_g64(
     Ok((out_q, out_k, out_v))
 }
 
+/// Fused RMSNorm + 2-way (gate, up) projection (bits=4, group_size=64).
+///
+/// Computes
+///   `Y_gate = RMSNorm(x; gamma, eps) @ W_gate^T`
+///   `Y_up   = RMSNorm(x; gamma, eps) @ W_up^T`
+/// in a **single** Metal dispatch by piggybacking on the same MSL kernel
+/// as [`fused_rmsnorm_qkv_fast_g64`] with `n_v = 0` — the "V" branch
+/// early-returns and never touches its buffers, so we pass `qweight_q` /
+/// `scales_q` / `biases_q` and the `Yq` output as harmless dummies for
+/// the V slots.  Saves 1 dispatch per MLP layer vs the previous two
+/// `fused_rmsnorm_qmv_fast_g64` calls (the RMS reduction was being
+/// computed twice).
+///
+/// Eligibility: same as [`fused_rmsnorm_qkv_fast_g64`] minus the V check.
+///
+/// Returns `Ok((Y_gate, Y_up))` of shapes `[1, n_gate]`, `[1, n_up]`.
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rmsnorm_gate_up_fast_g64(
+    x: &Tensor,
+    gamma: &Tensor,
+    eps: f32,
+    qweight_gate: &Tensor,
+    scales_gate: &Tensor,
+    biases_gate: &Tensor,
+    qweight_up: &Tensor,
+    scales_up: &Tensor,
+    biases_up: &Tensor,
+    group_size: usize,
+) -> AnyResult<(Tensor, Tensor)> {
+    let device = x.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("fused_rmsnorm_gate_up_fast_g64 requires Metal device"),
+    };
+    let (m, k) = x.dims2()?;
+    let (n_gate, _) = qweight_gate.dims2()?;
+    let (n_up, _) = qweight_up.dims2()?;
+    if m != 1 {
+        bail!("fused_rmsnorm_gate_up_fast_g64 requires M=1, got {m}");
+    }
+    if group_size != QMV_FAST_MLX_GROUP {
+        bail!(
+            "fused_rmsnorm_gate_up_fast_g64 requires group_size={QMV_FAST_MLX_GROUP}, got {group_size}"
+        );
+    }
+    if k % QMV_FAST_MLX_BLOCK_K != 0 {
+        bail!(
+            "fused_rmsnorm_gate_up_fast_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}"
+        );
+    }
+    for (label, n) in [("n_gate", n_gate), ("n_up", n_up)] {
+        if n % QMV_FAST_MLX_ROWS_PER_TG != 0 {
+            bail!(
+                "fused_rmsnorm_gate_up_fast_g64 requires {label} % {QMV_FAST_MLX_ROWS_PER_TG} == 0, got {label}={n}"
+            );
+        }
+    }
+    let gamma_dims = gamma.dims();
+    if gamma_dims != [k] {
+        bail!(
+            "fused_rmsnorm_gate_up_fast_g64: gamma must be 1-D of len {k}, got {:?}",
+            gamma_dims
+        );
+    }
+    if x.dtype() != gamma.dtype() {
+        bail!(
+            "fused_rmsnorm_gate_up_fast_g64: x dtype {:?} != gamma dtype {:?}",
+            x.dtype(),
+            gamma.dtype()
+        );
+    }
+
+    let dtype = x.dtype();
+    let out_gate = Tensor::zeros((m, n_gate), dtype, &device)?;
+    let out_up = Tensor::zeros((m, n_up), dtype, &device)?;
+    // Reuse the 3-way QKV kernel binary (same MSL).
+    let fn_name = fused_rmsnorm_qkv_fast_g64_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let elem_bytes = dtype.size_in_bytes();
+
+    let k_u = k as u32;
+    let n_gate_u = n_gate as u32;
+    let n_up_u = n_up as u32;
+    let n_v_u: u32 = 0;
+    let eps_f = eps;
+
+    {
+        let (x_st, x_l) = x.storage_and_layout();
+        let x_st = match &*x_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("X not metal"),
+        };
+        let (gm_st, gm_l) = gamma.storage_and_layout();
+        let gm_st = match &*gm_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("gamma not metal"),
+        };
+        let (qwg_st, qwg_l) = qweight_gate.storage_and_layout();
+        let qwg_st = match &*qwg_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("qweight_gate not metal"),
+        };
+        let (scg_st, scg_l) = scales_gate.storage_and_layout();
+        let scg_st = match &*scg_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("scales_gate not metal"),
+        };
+        let (big_st, big_l) = biases_gate.storage_and_layout();
+        let big_st = match &*big_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("biases_gate not metal"),
+        };
+        let (qwu_st, qwu_l) = qweight_up.storage_and_layout();
+        let qwu_st = match &*qwu_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("qweight_up not metal"),
+        };
+        let (scu_st, scu_l) = scales_up.storage_and_layout();
+        let scu_st = match &*scu_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("scales_up not metal"),
+        };
+        let (biu_st, biu_l) = biases_up.storage_and_layout();
+        let biu_st = match &*biu_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("biases_up not metal"),
+        };
+        let (yg_st, yg_l) = out_gate.storage_and_layout();
+        let yg_st = match &*yg_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("y_gate not metal"),
+        };
+        let (yu_st, yu_l) = out_up.storage_and_layout();
+        let yu_st = match &*yu_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("y_up not metal"),
+        };
+
+        let x_off = x_l.start_offset() * elem_bytes;
+        let gm_off = gm_l.start_offset() * elem_bytes;
+        let qwg_off = qwg_l.start_offset() * 4;
+        let scg_off = scg_l.start_offset() * elem_bytes;
+        let big_off = big_l.start_offset() * elem_bytes;
+        let qwu_off = qwu_l.start_offset() * 4;
+        let scu_off = scu_l.start_offset() * elem_bytes;
+        let biu_off = biu_l.start_offset() * elem_bytes;
+        let yg_off = yg_l.start_offset() * elem_bytes;
+        let yu_off = yu_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("fused_rmsnorm_gate_up_fast_g64 encoder: {e}"))?;
+        encoder.set_label("velox.paged.fused_rmsnorm_gate_up_fast_g64");
+        encoder.set_compute_pipeline_state(&pipeline);
+        // Slot Q := gate, slot K := up, slot V := unused (n_v=0 → no dispatch).
+        encoder.set_buffer(0, Some(qwg_st.buffer()), qwg_off);
+        encoder.set_buffer(1, Some(scg_st.buffer()), scg_off);
+        encoder.set_buffer(2, Some(big_st.buffer()), big_off);
+        encoder.set_buffer(3, Some(qwu_st.buffer()), qwu_off);
+        encoder.set_buffer(4, Some(scu_st.buffer()), scu_off);
+        encoder.set_buffer(5, Some(biu_st.buffer()), biu_off);
+        // Dummy V buffers — never read (n_v=0 → kernel early-returns
+        // before touching them).  Reuse gate's buffers as harmless aliases.
+        encoder.set_buffer(6, Some(qwg_st.buffer()), qwg_off);
+        encoder.set_buffer(7, Some(scg_st.buffer()), scg_off);
+        encoder.set_buffer(8, Some(big_st.buffer()), big_off);
+        encoder.set_buffer(9, Some(x_st.buffer()), x_off);
+        encoder.set_buffer(10, Some(yg_st.buffer()), yg_off);
+        encoder.set_buffer(11, Some(yu_st.buffer()), yu_off);
+        // Dummy V output — never written.
+        encoder.set_buffer(12, Some(yg_st.buffer()), yg_off);
+        encoder.set_buffer(13, Some(gm_st.buffer()), gm_off);
+        encoder.set_bytes(14, &k_u);
+        encoder.set_bytes(15, &n_gate_u);
+        encoder.set_bytes(16, &n_up_u);
+        encoder.set_bytes(17, &n_v_u);
+        encoder.set_bytes(18, &eps_f);
+        encoder.set_threadgroup_memory_length(0, 16);
+
+        let total_rows = n_gate + n_up;
+        let tg_count = MTLSize {
+            width: 1,
+            height: total_rows / QMV_FAST_MLX_ROWS_PER_TG,
+            depth: 1,
+        };
+        let threads_per_tg = MTLSize {
+            width: 64,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(tg_count, threads_per_tg);
+        drop(encoder);
+    }
+    Ok((out_gate, out_up))
+}
+
 /// Fused SwiGLU: `y = silu(a) * b` in a single Metal dispatch.
 ///
 /// Replaces Candle's two-dispatch sequence
