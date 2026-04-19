@@ -190,6 +190,168 @@ PAGED_DECODE_ATTN(paged_decode_attention_f32,  float)
 PAGED_DECODE_ATTN(paged_decode_attention_f16,  half)
 PAGED_DECODE_ATTN(paged_decode_attention_bf16, bfloat)
 
+// =====================================================================
+//  paged_decode_attention_scatter — Sprint 1 / Fusion B
+//
+// Same as `paged_decode_attention` but with the per-token K/V scatter
+// **fused** into the same dispatch.
+//
+// Pipeline per token (per (seq, h_q) threadgroup):
+//   1. Q is loaded into shared mem (as before).
+//   2. The attention loop walks positions [start, kv_len-1).  Each
+//      thread reads K/V from the pool exactly like the unfused kernel.
+//   3. The NEW position kv_len-1 reads K/V directly from the input
+//      tensors `K_input` / `V_input`  (NOT from the pool).  This
+//      sidesteps the inter-threadgroup race that would otherwise
+//      occur if multiple Q heads sharing one KV head tried to read a
+//      pool slot before its `writer` tg had finished scattering it.
+//   4. After the attention loop, the "writer" tg for each h_kv
+//      (= the tg whose h_q == h_kv * kv_groups) writes the new K/V
+//      values into the pool at (page_id, h_kv, slot, *) so that
+//      *future* decode tokens can find them.
+//
+// Eliminates the two `batched_scatter` dispatches per layer
+// (-56 dispatches/token over a 28-layer Qwen3-0.6B forward).
+//
+// Tensor layouts (all contiguous, all same dtype T except integer tables):
+//   Q             : [N, H_q, D]
+//   K_input       : [N, H_kv, D]      (this token's K, before scatter)
+//   V_input       : [N, H_kv, D]      (this token's V, before scatter)
+//   K_pool, V_pool: [P, H_kv, S, D]
+//   block_tables  : [N, MB]           uint
+//   kv_lens       : [N]               uint   (number of valid KV positions per seq, INCLUDING this new one)
+//   page_ids      : [N]               uint   (page where the new slot lives)
+//   slots         : [N]               uint   (slot index within that page)
+//   Out           : [N, H_q, D]
+//
+// Grid: (N, H_q, 1).  Threads/group: D (D ≤ 256, D % 32 == 0).
+// =====================================================================
+#define PAGED_DECODE_ATTN_SCATTER(NAME, T)                                     \
+kernel void NAME(                                                              \
+    device const T    *Q              [[buffer(0)]],                           \
+    device const T    *K_pool         [[buffer(1)]],                           \
+    device const T    *V_pool         [[buffer(2)]],                           \
+    device const uint *block_tables   [[buffer(3)]],                           \
+    device const uint *kv_lens        [[buffer(4)]],                           \
+    device       T    *Out            [[buffer(5)]],                           \
+    device const T    *K_input        [[buffer(6)]],                           \
+    device const T    *V_input        [[buffer(7)]],                           \
+    device const uint *page_ids       [[buffer(8)]],                           \
+    device const uint *slots          [[buffer(9)]],                           \
+    device       T    *K_pool_w       [[buffer(10)]],                          \
+    device       T    *V_pool_w       [[buffer(11)]],                          \
+    constant float &scale             [[buffer(12)]],                          \
+    constant uint  &num_q_heads       [[buffer(13)]],                          \
+    constant uint  &num_kv_heads      [[buffer(14)]],                          \
+    constant uint  &head_dim          [[buffer(15)]],                          \
+    constant uint  &page_size         [[buffer(16)]],                          \
+    constant uint  &max_blocks        [[buffer(17)]],                          \
+    constant uint  &sliding_window    [[buffer(18)]],                          \
+    uint3 tg_id                       [[threadgroup_position_in_grid]],        \
+    uint3 tid_v                       [[thread_position_in_threadgroup]]       \
+) {                                                                            \
+    uint seq_id = tg_id.x;                                                     \
+    uint h_q    = tg_id.y;                                                     \
+    uint tid    = tid_v.x;                                                     \
+    uint kv_groups = num_q_heads / num_kv_heads;                               \
+    uint h_kv   = h_q / kv_groups;                                             \
+    uint kv_len = kv_lens[seq_id];                                             \
+    /* Sliding window. */                                                      \
+    uint start  = (sliding_window > 0u && kv_len > sliding_window)             \
+                  ? (kv_len - sliding_window)                                  \
+                  : 0u;                                                        \
+    uint last_pos = kv_len - 1u;                                               \
+                                                                               \
+    threadgroup float q_shared[D_MAX];                                         \
+    threadgroup float scratch[D_MAX];                                          \
+                                                                               \
+    if (tid < head_dim) {                                                      \
+        q_shared[tid] = (float)Q[(seq_id * num_q_heads + h_q) * head_dim       \
+                                 + tid];                                       \
+    }                                                                          \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+                                                                               \
+    float out_acc = 0.0;                                                       \
+    float m = -INFINITY;                                                       \
+    float l = 0.0;                                                             \
+                                                                               \
+    /* MAIN LOOP — pool reads only, no per-iter branch.                      */\
+    for (uint pos = start; pos < last_pos; pos++) {                            \
+        uint page_idx = pos / page_size;                                       \
+        uint slot     = pos - page_idx * page_size;                            \
+        uint page_id  = block_tables[seq_id * max_blocks + page_idx];          \
+        uint base = page_id * (num_kv_heads * page_size * head_dim)            \
+                  + h_kv    * (page_size * head_dim)                           \
+                  + slot    * head_dim;                                        \
+                                                                               \
+        scratch[tid] = (tid < head_dim)                                        \
+            ? q_shared[tid] * (float)K_pool[base + tid]                        \
+            : 0.0;                                                             \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+        for (uint stride = head_dim / 2; stride > 0; stride /= 2) {            \
+            if (tid < stride) {                                                \
+                scratch[tid] += scratch[tid + stride];                         \
+            }                                                                  \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                   \
+        }                                                                      \
+        float s = scratch[0] * scale;                                          \
+                                                                               \
+        float new_m = max(m, s);                                               \
+        float alpha = exp(m - new_m);                                          \
+        float beta  = exp(s - new_m);                                          \
+        if (tid < head_dim) {                                                  \
+            float v_val = (float)V_pool[base + tid];                           \
+            out_acc = out_acc * alpha + beta * v_val;                          \
+        }                                                                      \
+        l = l * alpha + beta;                                                  \
+        m = new_m;                                                             \
+    }                                                                          \
+                                                                               \
+    /* LAST POSITION — read NEW K/V from input tensors (race-free).         */ \
+    {                                                                          \
+        uint base_in = (seq_id * num_kv_heads + h_kv) * head_dim;              \
+        float k_val = (tid < head_dim) ? (float)K_input[base_in + tid] : 0.0;  \
+        float v_val = (tid < head_dim) ? (float)V_input[base_in + tid] : 0.0;  \
+        scratch[tid] = (tid < head_dim) ? q_shared[tid] * k_val : 0.0;         \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+        for (uint stride = head_dim / 2; stride > 0; stride /= 2) {            \
+            if (tid < stride) {                                                \
+                scratch[tid] += scratch[tid + stride];                         \
+            }                                                                  \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                   \
+        }                                                                      \
+        float s = scratch[0] * scale;                                          \
+        float new_m = max(m, s);                                               \
+        float alpha = exp(m - new_m);                                          \
+        float beta  = exp(s - new_m);                                          \
+        if (tid < head_dim) {                                                  \
+            out_acc = out_acc * alpha + beta * v_val;                          \
+        }                                                                      \
+        l = l * alpha + beta;                                                  \
+        m = new_m;                                                             \
+                                                                               \
+        /* Scatter the NEW K/V into the pool while we still have it loaded   */\
+        /* in registers. Only the lead q-head per kv-head writes (race-free).*/\
+        if (h_q == h_kv * kv_groups && tid < head_dim) {                       \
+            uint page_id = page_ids[seq_id];                                   \
+            uint slot    = slots[seq_id];                                      \
+            uint pool_base = page_id * (num_kv_heads * page_size * head_dim)   \
+                           + h_kv    * (page_size * head_dim)                  \
+                           + slot    * head_dim;                               \
+            K_pool_w[pool_base + tid] = (T)k_val;                              \
+            V_pool_w[pool_base + tid] = (T)v_val;                              \
+        }                                                                      \
+    }                                                                          \
+                                                                               \
+    if (tid < head_dim) {                                                      \
+        Out[(seq_id * num_q_heads + h_q) * head_dim + tid] = (T)(out_acc / l); \
+    }                                                                          \
+}
+
+PAGED_DECODE_ATTN_SCATTER(paged_decode_attention_scatter_f32,  float)
+PAGED_DECODE_ATTN_SCATTER(paged_decode_attention_scatter_f16,  half)
+PAGED_DECODE_ATTN_SCATTER(paged_decode_attention_scatter_bf16, bfloat)
+
 // ----- batched_rope_decode --------------------------------------------
 //
 // Apply RoPE in-place on a packed [N, H, D] tensor where each row n has
@@ -1349,6 +1511,255 @@ MLX_FUSED_RMSNORM_QKV_FAST_4BIT_G64(fused_rmsnorm_qkv_fast_g64_f16,  half)
 MLX_FUSED_RMSNORM_QKV_FAST_4BIT_G64(fused_rmsnorm_qkv_fast_g64_bf16, bfloat)
 
 // =====================================================================
+//   fused_rmsnorm_qkv_rope_decode_g64 — Sprint 1 / Fusion A
+//
+// Single-token decode kernel that combines, in ONE Metal dispatch:
+//   1. Input RMSNorm:        h = RMSNorm(x; gamma_in, eps_in)
+//   2. Q/K/V projections:    Yq=h@Wq^T, Yk=h@Wk^T, Yv=h@Wv^T  (4-bit, g=64)
+//   3. Per-head RMSNorm Q:   for h in heads_q: Yq[h] = RMSNorm(Yq[h]; gamma_q, eps_qk)
+//   4. Per-head RMSNorm K:   for h in heads_kv: Yk[h] = RMSNorm(Yk[h]; gamma_k, eps_qk)
+//   5. RoPE on Q and K:      pair-wise rotation using cos_tab/sin_tab + positions
+//
+// Replaces 3 dispatches (fused_rmsnorm_qkv_fast_g64 + 2× fused_rmsnorm_rope_decode
+// for Q and K) with a single dispatch.
+//
+// === Geometry ===
+// Grid:           (M, n_heads_q + 2*n_heads_kv, 1)
+// Threads/TG:     head_dim (= 128 for Qwen3, must equal head_dim and be multiple of 32)
+// Threadgroup mem: ((K * 4) + (head_dim * 4) + 32) bytes
+//                  = K floats for x_norm  + head_dim floats for head_buf + small_scratch[8]
+//
+// One TG = one output head:
+//   tid.y < n_heads_q                      → Q head, local_id = tid.y
+//   tid.y < n_heads_q + n_heads_kv         → K head, local_id = tid.y - n_heads_q
+//   else                                   → V head, local_id = tid.y - n_heads_q - n_heads_kv
+//
+// Each thread within a TG owns exactly ONE output channel (1 thread per
+// channel, no simdgroup reduction in the matvec — every thread does its
+// own dot product directly).  This is the price we pay for being able to
+// share `head_buf` across all channels of the head.  For head_dim=128 and
+// hidden_size=1024 it works out to ~1024 ops/thread/channel → fits in a
+// few microseconds even on M2 Max.
+//
+// === Eligibility ===
+//   * M = 1                                (single-token decode)
+//   * group_size = 64                       (constant in macro)
+//   * head_dim multiple of 32 (=> ≥1 simdgroup, multiple of warp size)
+//   * head_dim divides n_q, n_k, n_v
+//   * gamma_in : [K], gamma_q : [head_dim], gamma_k : [head_dim]
+// =====================================================================
+#define MLX_FUSED_RMSNORM_QKV_ROPE_DECODE_4BIT_G64(NAME, T)                       \
+kernel void NAME(                                                                  \
+    device const uint   *qweight_q      [[buffer(0)]],                             \
+    device const T      *scales_q       [[buffer(1)]],                             \
+    device const T      *biases_q       [[buffer(2)]],                             \
+    device const uint   *qweight_k      [[buffer(3)]],                             \
+    device const T      *scales_k       [[buffer(4)]],                             \
+    device const T      *biases_k       [[buffer(5)]],                             \
+    device const uint   *qweight_v      [[buffer(6)]],                             \
+    device const T      *scales_v       [[buffer(7)]],                             \
+    device const T      *biases_v       [[buffer(8)]],                             \
+    device const T      *x              [[buffer(9)]],                             \
+    device       T      *y_q            [[buffer(10)]],                            \
+    device       T      *y_k            [[buffer(11)]],                            \
+    device       T      *y_v            [[buffer(12)]],                            \
+    device const T      *gamma_in       [[buffer(13)]],                            \
+    device const T      *gamma_q        [[buffer(14)]],                            \
+    device const T      *gamma_k        [[buffer(15)]],                            \
+    device const T      *cos_tab        [[buffer(16)]],                            \
+    device const T      *sin_tab        [[buffer(17)]],                            \
+    device const uint   *positions      [[buffer(18)]],                            \
+    constant uint       &in_vec_size    [[buffer(19)]],                            \
+    constant uint       &n_heads_q      [[buffer(20)]],                            \
+    constant uint       &n_heads_kv     [[buffer(21)]],                            \
+    constant uint       &head_dim       [[buffer(22)]],                            \
+    constant uint       &cos_stride     [[buffer(23)]],                            \
+    constant float      &eps_in         [[buffer(24)]],                            \
+    constant float      &eps_qk         [[buffer(25)]],                            \
+    threadgroup float   *tg_scratch     [[threadgroup(0)]],                        \
+    uint3 tid                           [[threadgroup_position_in_grid]],          \
+    uint  simd_gid                      [[simdgroup_index_in_threadgroup]],        \
+    uint  simd_lid                      [[thread_index_in_simdgroup]],             \
+    uint3 tg_size_v                     [[threads_per_threadgroup]]                \
+) {                                                                                \
+    constexpr uint group_size  = 64u;                                              \
+    constexpr uint pack_factor = 8u;                  /* 8 * 4-bit = 1 uint32 */   \
+    const uint tg_size = tg_size_v.x;                                              \
+    const uint tid_in_tg = simd_gid * 32u + simd_lid;                              \
+    const uint num_simdgroups = tg_size / 32u;                                     \
+    const uint head_idx = tid.y;                                                   \
+    const uint m = tid.x;                                                          \
+                                                                                   \
+    /* Decide which projection (Q, K or V) and per-projection head index. */       \
+    uint kind;          /* 0=Q, 1=K, 2=V */                                        \
+    uint local_head;                                                               \
+    if (head_idx < n_heads_q) {                                                    \
+        kind = 0u;                                                                 \
+        local_head = head_idx;                                                     \
+    } else if (head_idx < n_heads_q + n_heads_kv) {                                \
+        kind = 1u;                                                                 \
+        local_head = head_idx - n_heads_q;                                         \
+    } else {                                                                       \
+        kind = 2u;                                                                 \
+        local_head = head_idx - n_heads_q - n_heads_kv;                            \
+    }                                                                              \
+                                                                                   \
+    /* Threadgroup memory layout: */                                               \
+    /*   [0,   K)            -> x_norm[k]      (float)        */                   \
+    /*   [K,   K+head_dim)   -> head_buf[c]    (float, Q/K)   */                   \
+    /*   [K+head_dim, +8)    -> small_scratch  (reductions)   */                   \
+    threadgroup float *x_norm_buf   = tg_scratch;                                  \
+    threadgroup float *head_buf     = tg_scratch + in_vec_size;                    \
+    threadgroup float *small_scratch= head_buf   + head_dim;                       \
+                                                                                   \
+    /* === Phase 1: RMSNorm of input X (recomputed per-tg, ~2KB read). === */      \
+    device const T *x_base = x + m * in_vec_size;                                  \
+    float sum_sq = 0.f;                                                            \
+    for (uint k = tid_in_tg; k < in_vec_size; k += tg_size) {                      \
+        float v = (float)x_base[k];                                                \
+        sum_sq = fma(v, v, sum_sq);                                                \
+    }                                                                              \
+    sum_sq = simd_sum(sum_sq);                                                     \
+    if (simd_lid == 0u) {                                                          \
+        small_scratch[simd_gid] = sum_sq;                                          \
+    }                                                                              \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+    if (tid_in_tg == 0u) {                                                         \
+        float total = 0.f;                                                         \
+        for (uint i = 0u; i < num_simdgroups; i++) {                               \
+            total += small_scratch[i];                                             \
+        }                                                                          \
+        small_scratch[0] = rsqrt(total / (float)in_vec_size + eps_in);             \
+    }                                                                              \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+    float rms_scale = small_scratch[0];                                            \
+                                                                                   \
+    for (uint k = tid_in_tg; k < in_vec_size; k += tg_size) {                      \
+        x_norm_buf[k] = (float)x_base[k] * rms_scale * (float)gamma_in[k];         \
+    }                                                                              \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+                                                                                   \
+    /* === Phase 2: Quantized matvec — one channel per thread. === */              \
+    /* out_row_global = local_head * head_dim + tid_in_tg                  */      \
+    uint out_row = local_head * head_dim + tid_in_tg;                              \
+                                                                                   \
+    device const uint *qw;                                                         \
+    device const T    *sc;                                                         \
+    device const T    *bi;                                                         \
+    if (kind == 0u) {                                                              \
+        qw = qweight_q;  sc = scales_q;  bi = biases_q;                            \
+    } else if (kind == 1u) {                                                       \
+        qw = qweight_k;  sc = scales_k;  bi = biases_k;                            \
+    } else {                                                                       \
+        qw = qweight_v;  sc = scales_v;  bi = biases_v;                            \
+    }                                                                              \
+    const uint groups_per_row = in_vec_size / group_size;                          \
+    const uint packs_per_row  = in_vec_size / pack_factor;                         \
+                                                                                   \
+    device const uint *qw_row = qw + out_row * packs_per_row;                      \
+    device const T    *sc_row = sc + out_row * groups_per_row;                     \
+    device const T    *bi_row = bi + out_row * groups_per_row;                     \
+                                                                                   \
+    float acc = 0.f;                                                               \
+    /* Each group covers 64 input elements = 8 packed uint32 (8x4=32-bit each).*/  \
+    for (uint g = 0u; g < groups_per_row; g++) {                                   \
+        float scale = (float)sc_row[g];                                            \
+        float bias  = (float)bi_row[g];                                            \
+        device const uint *gw = qw_row + g * (group_size / pack_factor);           \
+        const uint k_base = g * group_size;                                        \
+        float dot_g = 0.f;                                                         \
+        float xsum  = 0.f;                                                         \
+        for (uint p = 0u; p < (group_size / pack_factor); p++) {                   \
+            uint packed = gw[p];                                                   \
+            uint koff = k_base + p * pack_factor;                                  \
+            float w0 = (float)((packed >>  0u) & 0xfu);                            \
+            float w1 = (float)((packed >>  4u) & 0xfu);                            \
+            float w2 = (float)((packed >>  8u) & 0xfu);                            \
+            float w3 = (float)((packed >> 12u) & 0xfu);                            \
+            float w4 = (float)((packed >> 16u) & 0xfu);                            \
+            float w5 = (float)((packed >> 20u) & 0xfu);                            \
+            float w6 = (float)((packed >> 24u) & 0xfu);                            \
+            float w7 = (float)((packed >> 28u) & 0xfu);                            \
+            float x0 = x_norm_buf[koff + 0u];                                      \
+            float x1 = x_norm_buf[koff + 1u];                                      \
+            float x2 = x_norm_buf[koff + 2u];                                      \
+            float x3 = x_norm_buf[koff + 3u];                                      \
+            float x4 = x_norm_buf[koff + 4u];                                      \
+            float x5 = x_norm_buf[koff + 5u];                                      \
+            float x6 = x_norm_buf[koff + 6u];                                      \
+            float x7 = x_norm_buf[koff + 7u];                                      \
+            dot_g  += x0*w0 + x1*w1 + x2*w2 + x3*w3                                \
+                    + x4*w4 + x5*w5 + x6*w6 + x7*w7;                               \
+            xsum   += x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;                       \
+        }                                                                          \
+        acc += scale * dot_g + bias * xsum;                                        \
+    }                                                                              \
+                                                                                   \
+    /* === V branch: write straight to global, no qknorm/RoPE. === */              \
+    if (kind == 2u) {                                                              \
+        device T *yp = y_v + m * (n_heads_kv * head_dim)                           \
+                            + local_head * head_dim                                \
+                            + tid_in_tg;                                           \
+        *yp = (T)acc;                                                              \
+        return;                                                                    \
+    }                                                                              \
+                                                                                   \
+    /* === Phase 3: per-head RMSNorm (Q or K). === */                              \
+    head_buf[tid_in_tg] = acc;                                                     \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+                                                                                   \
+    float local_qk = acc * acc;                                                    \
+    local_qk = simd_sum(local_qk);                                                 \
+    if (simd_lid == 0u) {                                                          \
+        small_scratch[simd_gid] = local_qk;                                        \
+    }                                                                              \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+    if (tid_in_tg == 0u) {                                                         \
+        float total_qk = 0.f;                                                      \
+        for (uint i = 0u; i < num_simdgroups; i++) {                               \
+            total_qk += small_scratch[i];                                          \
+        }                                                                          \
+        small_scratch[0] = rsqrt(total_qk / (float)head_dim + eps_qk);             \
+    }                                                                              \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+    float qk_rms = small_scratch[0];                                               \
+                                                                                   \
+    device const T *gamma_qk = (kind == 0u) ? gamma_q : gamma_k;                   \
+    float normed = head_buf[tid_in_tg] * qk_rms * (float)gamma_qk[tid_in_tg];      \
+    head_buf[tid_in_tg] = normed;                                                  \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+                                                                                   \
+    /* === Phase 4: RoPE rotation (channels paired (i, i+half_d)). === */          \
+    uint half_d = head_dim >> 1u;                                                  \
+    if (tid_in_tg < half_d) {                                                      \
+        uint pos = positions[m];                                                   \
+        float lo = head_buf[tid_in_tg];                                            \
+        float hi = head_buf[tid_in_tg + half_d];                                   \
+        float c  = (float)cos_tab[pos * cos_stride + tid_in_tg];                   \
+        float s  = (float)sin_tab[pos * cos_stride + tid_in_tg];                   \
+        float lo_new = lo * c - hi * s;                                            \
+        float hi_new = lo * s + hi * c;                                            \
+        if (kind == 0u) {                                                          \
+            device T *yp = y_q + m * (n_heads_q * head_dim)                        \
+                                + local_head * head_dim                            \
+                                + tid_in_tg;                                       \
+            yp[0]      = (T)lo_new;                                                \
+            yp[half_d] = (T)hi_new;                                                \
+        } else {                                                                   \
+            device T *yp = y_k + m * (n_heads_kv * head_dim)                       \
+                                + local_head * head_dim                            \
+                                + tid_in_tg;                                       \
+            yp[0]      = (T)lo_new;                                                \
+            yp[half_d] = (T)hi_new;                                                \
+        }                                                                          \
+    }                                                                              \
+}
+
+MLX_FUSED_RMSNORM_QKV_ROPE_DECODE_4BIT_G64(fused_rmsnorm_qkv_rope_decode_g64_f32,  float)
+MLX_FUSED_RMSNORM_QKV_ROPE_DECODE_4BIT_G64(fused_rmsnorm_qkv_rope_decode_g64_f16,  half)
+MLX_FUSED_RMSNORM_QKV_ROPE_DECODE_4BIT_G64(fused_rmsnorm_qkv_rope_decode_g64_bf16, bfloat)
+
+// =====================================================================
 //   fused_swiglu — y[i] = silu(a[i]) * b[i] in one dispatch.
 //
 // Replaces the canonical SwiGLU pair `(silu(gate) * up)` (= 2 elementwise
@@ -1571,6 +1982,7 @@ impl InplaceOp2 for ScatterSlot {
         let encoder = device
             .command_encoder()
             .map_err(|e| candle_core::Error::Msg(format!("paged scatter encoder: {e}")))?;
+        let _t = super::profiler::DispatchTimer::new("scatter_slot");
         encoder.set_label("velox.paged.scatter_slot");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(pool.buffer()), pool_offset);
@@ -1813,6 +2225,7 @@ pub fn paged_decode_attention(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("paged_decode_attention encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("decode_attention");
         encoder.set_label("velox.paged.decode_attention");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(q_st.buffer()), q_off);
@@ -1857,6 +2270,270 @@ pub fn paged_decode_attention(
     _sliding_window: u32,
 ) -> AnyResult<Tensor> {
     bail!("paged_decode_attention is only available on macOS with the candle-metal feature")
+}
+
+// =====================================================================
+//   paged_decode_attention_scatter — Sprint 1 / Fusion B
+//
+//   Single-dispatch fusion of `batched_scatter(K) + batched_scatter(V) +
+//   paged_decode_attention`.  Saves 2 dispatches per layer.
+// =====================================================================
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+fn decode_scatter_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "paged_decode_attention_scatter_f32",
+        DType::F16 => "paged_decode_attention_scatter_f16",
+        DType::BF16 => "paged_decode_attention_scatter_bf16",
+        other => bail!("paged_decode_attention_scatter: unsupported dtype {other:?}"),
+    })
+}
+
+/// Same semantics as the chained sequence
+/// ```text
+///   batched_scatter(K_pool, K_input, page_ids, slots);
+///   batched_scatter(V_pool, V_input, page_ids, slots);
+///   paged_decode_attention(Q, K_pool, V_pool, block_table, kv_lens, ...)
+/// ```
+/// in **one** Metal dispatch.  The new K/V are read directly from
+/// `K_input`/`V_input` for the last KV position (race-free across q-heads
+/// sharing one kv-head); they are scattered into the pool at the end of
+/// the kernel for *future* decode tokens.
+///
+/// `kv_lens` MUST already include the new token (i.e. `kv_lens[n] = old_len + 1`).
+/// `page_ids[n]` and `slots[n]` give the destination of the new K/V row in
+/// the layer's KV pool (= `block_tables[n][(kv_lens[n]-1)/page_size]` and
+/// `(kv_lens[n]-1) % page_size` respectively).
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attention_scatter(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    k_input: &Tensor,
+    v_input: &Tensor,
+    page_ids: &Tensor,
+    slots: &Tensor,
+    block_table: &Tensor,
+    kv_lens: &Tensor,
+    scale: f32,
+    sliding_window: u32,
+) -> AnyResult<Tensor> {
+    let device = q.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("paged_decode_attention_scatter requires a Metal device"),
+    };
+
+    let (n, h_q, head_dim) = q.dims3()?;
+    let (_p, h_kv, page_size, kd) = k_pool.dims4()?;
+    let (_pv, h_kv_v, ps_v, kd_v) = v_pool.dims4()?;
+    if h_kv != h_kv_v || page_size != ps_v || head_dim != kd || head_dim != kd_v {
+        bail!("paged_decode_attention_scatter: K/V pool shapes must match Q head_dim");
+    }
+    if h_q % h_kv != 0 {
+        bail!(
+            "paged_decode_attention_scatter: H_q={h_q} must be divisible by H_kv={h_kv}"
+        );
+    }
+    if head_dim > D_MAX {
+        bail!("paged_decode_attention_scatter: head_dim {head_dim} > D_MAX {D_MAX}");
+    }
+    if head_dim % 32 != 0 {
+        bail!(
+            "paged_decode_attention_scatter: head_dim {head_dim} not divisible by 32"
+        );
+    }
+
+    let (n_bt, max_blocks) = block_table.dims2()?;
+    if n_bt != n {
+        bail!("paged_decode_attention_scatter: block_table N={n_bt} mismatches Q N={n}");
+    }
+    let (n_kv,) = kv_lens.dims1().map(|x| (x,))?;
+    if n_kv != n {
+        bail!("paged_decode_attention_scatter: kv_lens N={n_kv} mismatches Q N={n}");
+    }
+
+    let k_in_dims = k_input.dims3()?;
+    let v_in_dims = v_input.dims3()?;
+    if k_in_dims != (n, h_kv, head_dim) || v_in_dims != (n, h_kv, head_dim) {
+        bail!(
+            "paged_decode_attention_scatter: K_input/V_input must be [N={n}, H_kv={h_kv}, D={head_dim}]"
+        );
+    }
+    if page_ids.dims() != [n] || slots.dims() != [n] {
+        bail!("paged_decode_attention_scatter: page_ids/slots must be [N={n}]");
+    }
+
+    let dtype = q.dtype();
+    if k_pool.dtype() != dtype
+        || v_pool.dtype() != dtype
+        || k_input.dtype() != dtype
+        || v_input.dtype() != dtype
+    {
+        bail!("paged_decode_attention_scatter: Q/K/V dtype mismatch");
+    }
+    if block_table.dtype() != DType::U32
+        || kv_lens.dtype() != DType::U32
+        || page_ids.dtype() != DType::U32
+        || slots.dtype() != DType::U32
+    {
+        bail!(
+            "paged_decode_attention_scatter: block_table/kv_lens/page_ids/slots must be U32"
+        );
+    }
+    for (label, t) in [
+        ("q", q),
+        ("k_pool", k_pool),
+        ("v_pool", v_pool),
+        ("k_input", k_input),
+        ("v_input", v_input),
+        ("block_table", block_table),
+        ("kv_lens", kv_lens),
+        ("page_ids", page_ids),
+        ("slots", slots),
+    ] {
+        if !t.is_contiguous() {
+            bail!("paged_decode_attention_scatter: {label} must be contiguous");
+        }
+    }
+
+    // SAFETY: kernel writes every output cell.
+    let out = unsafe { Tensor::empty((n, h_q, head_dim), dtype, &device)? };
+
+    let fn_name = decode_scatter_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+
+    let elem_bytes = dtype.size_in_bytes();
+
+    let h_q_u = h_q as u32;
+    let h_kv_u = h_kv as u32;
+    let head_dim_u = head_dim as u32;
+    let page_size_u = page_size as u32;
+    let max_blocks_u = max_blocks as u32;
+
+    {
+        let (q_st, q_l) = q.storage_and_layout();
+        let q_st = match &*q_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("Q not metal"),
+        };
+        let (k_st, k_l) = k_pool.storage_and_layout();
+        let k_st = match &*k_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("K_pool not metal"),
+        };
+        let (v_st, v_l) = v_pool.storage_and_layout();
+        let v_st = match &*v_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("V_pool not metal"),
+        };
+        let (bt_st, bt_l) = block_table.storage_and_layout();
+        let bt_st = match &*bt_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("block_table not metal"),
+        };
+        let (kvl_st, kvl_l) = kv_lens.storage_and_layout();
+        let kvl_st = match &*kvl_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("kv_lens not metal"),
+        };
+        let (out_st, out_l) = out.storage_and_layout();
+        let out_st = match &*out_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("out not metal"),
+        };
+        let (kin_st, kin_l) = k_input.storage_and_layout();
+        let kin_st = match &*kin_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("K_input not metal"),
+        };
+        let (vin_st, vin_l) = v_input.storage_and_layout();
+        let vin_st = match &*vin_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("V_input not metal"),
+        };
+        let (pid_st, pid_l) = page_ids.storage_and_layout();
+        let pid_st = match &*pid_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("page_ids not metal"),
+        };
+        let (slot_st, slot_l) = slots.storage_and_layout();
+        let slot_st = match &*slot_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("slots not metal"),
+        };
+
+        let q_off = q_l.start_offset() * elem_bytes;
+        let k_off = k_l.start_offset() * elem_bytes;
+        let v_off = v_l.start_offset() * elem_bytes;
+        let bt_off = bt_l.start_offset() * 4;
+        let kvl_off = kvl_l.start_offset() * 4;
+        let out_off = out_l.start_offset() * elem_bytes;
+        let kin_off = kin_l.start_offset() * elem_bytes;
+        let vin_off = vin_l.start_offset() * elem_bytes;
+        let pid_off = pid_l.start_offset() * 4;
+        let slot_off = slot_l.start_offset() * 4;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("paged_decode_attention_scatter encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("decode_attention_scatter");
+        encoder.set_label("velox.paged.decode_attention_scatter");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(q_st.buffer()), q_off);
+        encoder.set_buffer(1, Some(k_st.buffer()), k_off);
+        encoder.set_buffer(2, Some(v_st.buffer()), v_off);
+        encoder.set_buffer(3, Some(bt_st.buffer()), bt_off);
+        encoder.set_buffer(4, Some(kvl_st.buffer()), kvl_off);
+        encoder.set_buffer(5, Some(out_st.buffer()), out_off);
+        encoder.set_buffer(6, Some(kin_st.buffer()), kin_off);
+        encoder.set_buffer(7, Some(vin_st.buffer()), vin_off);
+        encoder.set_buffer(8, Some(pid_st.buffer()), pid_off);
+        encoder.set_buffer(9, Some(slot_st.buffer()), slot_off);
+        encoder.set_buffer(10, Some(k_st.buffer()), k_off);
+        encoder.set_buffer(11, Some(v_st.buffer()), v_off);
+        encoder.set_bytes(12, &scale);
+        encoder.set_bytes(13, &h_q_u);
+        encoder.set_bytes(14, &h_kv_u);
+        encoder.set_bytes(15, &head_dim_u);
+        encoder.set_bytes(16, &page_size_u);
+        encoder.set_bytes(17, &max_blocks_u);
+        encoder.set_bytes(18, &sliding_window);
+
+        let groups = MTLSize {
+            width: n,
+            height: h_q,
+            depth: 1,
+        };
+        let tg = MTLSize {
+            width: head_dim,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(groups, tg);
+        drop(encoder);
+    }
+
+    Ok(out)
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attention_scatter(
+    _q: &Tensor,
+    _k_pool: &Tensor,
+    _v_pool: &Tensor,
+    _k_input: &Tensor,
+    _v_input: &Tensor,
+    _page_ids: &Tensor,
+    _slots: &Tensor,
+    _block_table: &Tensor,
+    _kv_lens: &Tensor,
+    _scale: f32,
+    _sliding_window: u32,
+) -> AnyResult<Tensor> {
+    bail!("paged_decode_attention_scatter is only available on macOS with the candle-metal feature")
 }
 
 // =====================================================================
@@ -1950,6 +2627,7 @@ pub fn batched_rope_decode(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("batched_rope_decode encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("batched_rope_decode");
         encoder.set_label("velox.paged.batched_rope_decode");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(x_st.buffer()), x_off);
@@ -2110,6 +2788,7 @@ pub fn fused_rmsnorm_rope_decode(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("fused_rmsnorm_rope_decode encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_rmsnorm_rope_decode");
         encoder.set_label("velox.paged.fused_rmsnorm_rope_decode");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(x_st.buffer()), x_off);
@@ -2241,6 +2920,7 @@ pub fn batched_scatter(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("batched_scatter encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("batched_scatter");
         encoder.set_label("velox.paged.batched_scatter");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(po_st.buffer()), po_off);
@@ -2436,6 +3116,7 @@ pub fn paged_prefill_attention(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("prefill encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("prefill_attention");
         encoder.set_label("velox.paged.prefill_attention");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(q_st.buffer()), q_off);
@@ -2685,6 +3366,7 @@ pub fn qmv_fast_mlx_g64(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("qmv_fast_mlx_g64 encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("qmv_fast_mlx_g64");
         encoder.set_label("velox.paged.qmv_fast_mlx_g64");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(qw_st.buffer()), qw_off);
@@ -2836,6 +3518,7 @@ pub fn fused_rmsnorm_qmv_fast_g64(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("fused_rmsnorm_qmv_fast_g64 encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_rmsnorm_qmv_fast_g64");
         encoder.set_label("velox.paged.fused_rmsnorm_qmv_fast_g64");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(qw_st.buffer()), qw_off);
@@ -3064,6 +3747,7 @@ pub fn fused_rmsnorm_qkv_fast_g64(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("fused_rmsnorm_qkv_fast_g64 encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_rmsnorm_qkv_fast_g64");
         encoder.set_label("velox.paged.fused_rmsnorm_qkv_fast_g64");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(qwq_st.buffer()), qwq_off);
@@ -3095,6 +3779,347 @@ pub fn fused_rmsnorm_qkv_fast_g64(
         };
         let threads_per_tg = MTLSize {
             width: 64,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(tg_count, threads_per_tg);
+        drop(encoder);
+    }
+    Ok((out_q, out_k, out_v))
+}
+
+// ---------------------------------------------------------------------
+//  fused_rmsnorm_qkv_rope_decode_g64 — Sprint 1 / Fusion A
+// ---------------------------------------------------------------------
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+fn fused_rmsnorm_qkv_rope_decode_g64_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "fused_rmsnorm_qkv_rope_decode_g64_f32",
+        DType::F16 => "fused_rmsnorm_qkv_rope_decode_g64_f16",
+        DType::BF16 => "fused_rmsnorm_qkv_rope_decode_g64_bf16",
+        other => bail!("fused_rmsnorm_qkv_rope_decode_g64: unsupported dtype {other:?}"),
+    })
+}
+
+/// Single-dispatch fusion of (RMSNorm + Q/K/V projection + per-head q_norm
+/// + per-head k_norm + RoPE) for **single-token decode**.
+///
+/// Replaces this 3-dispatch chain on the Qwen3-style hot path:
+///
+/// ```text
+///   (Yq, Yk, Yv) = fused_rmsnorm_qkv_fast_g64(x, gamma_in, ...)
+///   fused_rmsnorm_rope_decode(Yq, gamma_q, cos, sin, positions, ...)   // in-place
+///   fused_rmsnorm_rope_decode(Yk, gamma_k, cos, sin, positions, ...)   // in-place
+/// ```
+///
+/// with a single Metal dispatch.  At ~40 µs per dispatch on M2 Max this
+/// saves -2*28 ≈ -56 dispatches (-2.2 ms) per Qwen3-0.6B forward.
+///
+/// ### Eligibility (validated by caller)
+///   * `m == 1`                         — single-token decode
+///   * `group_size == 64`
+///   * `head_dim` is a multiple of 32 and divides `n_q`, `n_k`, `n_v`
+///   * `gamma_in.dims() == [k]`,  `gamma_q.dims() == gamma_k.dims() == [head_dim]`
+///   * `positions.dims() == [m]`        (u32 absolute KV position per token)
+///   * `cos_tab.dims() == sin_tab.dims() == [_, head_dim/2]`
+///
+/// ### Returns
+///   `Ok((Yq, Yk, Yv))` of shapes `[1, n_q]`, `[1, n_k]`, `[1, n_v]`,
+///   with q/k already RoPE-rotated and per-head normalized.
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rmsnorm_qkv_rope_decode_g64(
+    x: &Tensor,
+    gamma_in: &Tensor,
+    eps_in: f32,
+    qweight_q: &Tensor,
+    scales_q: &Tensor,
+    biases_q: &Tensor,
+    qweight_k: &Tensor,
+    scales_k: &Tensor,
+    biases_k: &Tensor,
+    qweight_v: &Tensor,
+    scales_v: &Tensor,
+    biases_v: &Tensor,
+    gamma_q: &Tensor,
+    gamma_k: &Tensor,
+    eps_qk: f32,
+    cos_tab: &Tensor,
+    sin_tab: &Tensor,
+    positions: &Tensor,
+    head_dim: usize,
+    num_heads_q: usize,
+    num_heads_kv: usize,
+    group_size: usize,
+) -> AnyResult<(Tensor, Tensor, Tensor)> {
+    let device = x.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("fused_rmsnorm_qkv_rope_decode_g64 requires Metal device"),
+    };
+    let (m, k) = x.dims2()?;
+    let (n_q, _) = qweight_q.dims2()?;
+    let (n_k, _) = qweight_k.dims2()?;
+    let (n_v, _) = qweight_v.dims2()?;
+
+    if m != 1 {
+        bail!("fused_rmsnorm_qkv_rope_decode_g64 requires M=1, got {m}");
+    }
+    if group_size != QMV_FAST_MLX_GROUP {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64 requires group_size={QMV_FAST_MLX_GROUP}, got {group_size}"
+        );
+    }
+    if k % QMV_FAST_MLX_BLOCK_K != 0 {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}"
+        );
+    }
+    if head_dim % 32 != 0 {
+        bail!("fused_rmsnorm_qkv_rope_decode_g64 requires head_dim % 32 == 0, got {head_dim}");
+    }
+    if n_q != num_heads_q * head_dim {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: n_q={n_q} != num_heads_q*head_dim ({})",
+            num_heads_q * head_dim
+        );
+    }
+    if n_k != num_heads_kv * head_dim || n_v != num_heads_kv * head_dim {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: n_k={n_k} or n_v={n_v} != num_heads_kv*head_dim ({})",
+            num_heads_kv * head_dim
+        );
+    }
+    let gamma_in_dims = gamma_in.dims();
+    if gamma_in_dims != [k] {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: gamma_in must be [{k}], got {:?}",
+            gamma_in_dims
+        );
+    }
+    if gamma_q.dims() != [head_dim] || gamma_k.dims() != [head_dim] {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: gamma_q/k must be [{head_dim}], got {:?} and {:?}",
+            gamma_q.dims(),
+            gamma_k.dims()
+        );
+    }
+    if positions.dims() != [m] {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: positions must be [{m}], got {:?}",
+            positions.dims()
+        );
+    }
+    if positions.dtype() != DType::U32 {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: positions must be u32, got {:?}",
+            positions.dtype()
+        );
+    }
+    let cos_dims = cos_tab.dims();
+    let sin_dims = sin_tab.dims();
+    let half_d = head_dim / 2;
+    if cos_dims.len() != 2 || cos_dims[1] != half_d {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: cos_tab must be [_, {half_d}], got {:?}",
+            cos_dims
+        );
+    }
+    if sin_dims != cos_dims {
+        bail!("fused_rmsnorm_qkv_rope_decode_g64: cos and sin must have same shape");
+    }
+    let dtype = x.dtype();
+    if gamma_in.dtype() != dtype
+        || gamma_q.dtype() != dtype
+        || gamma_k.dtype() != dtype
+        || cos_tab.dtype() != dtype
+        || sin_tab.dtype() != dtype
+    {
+        bail!(
+            "fused_rmsnorm_qkv_rope_decode_g64: x, gamma_in/q/k, cos, sin must share dtype, got x={:?}",
+            dtype
+        );
+    }
+
+    // SAFETY: kernel writes every output element exactly once (1 thread = 1
+    // channel for V; 1 thread writes 2 channels for Q/K via the RoPE pair).
+    let out_q = unsafe { Tensor::empty((m, n_q), dtype, &device)? };
+    let out_k = unsafe { Tensor::empty((m, n_k), dtype, &device)? };
+    let out_v = unsafe { Tensor::empty((m, n_v), dtype, &device)? };
+
+    let fn_name = fused_rmsnorm_qkv_rope_decode_g64_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let elem_bytes = dtype.size_in_bytes();
+
+    let cos_stride_u = cos_dims[1] as u32;
+    let in_vec_size_u = k as u32;
+    let n_heads_q_u = num_heads_q as u32;
+    let n_heads_kv_u = num_heads_kv as u32;
+    let head_dim_u = head_dim as u32;
+    let eps_in_f = eps_in;
+    let eps_qk_f = eps_qk;
+
+    {
+        let (x_st, x_l) = x.storage_and_layout();
+        let x_st = match &*x_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("X not metal"),
+        };
+        let (gin_st, gin_l) = gamma_in.storage_and_layout();
+        let gin_st = match &*gin_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("gamma_in not metal"),
+        };
+        let (gq_st, gq_l) = gamma_q.storage_and_layout();
+        let gq_st = match &*gq_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("gamma_q not metal"),
+        };
+        let (gk_st, gk_l) = gamma_k.storage_and_layout();
+        let gk_st = match &*gk_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("gamma_k not metal"),
+        };
+        let (cos_st, cos_l) = cos_tab.storage_and_layout();
+        let cos_st = match &*cos_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("cos_tab not metal"),
+        };
+        let (sin_st, sin_l) = sin_tab.storage_and_layout();
+        let sin_st = match &*sin_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("sin_tab not metal"),
+        };
+        let (pos_st, pos_l) = positions.storage_and_layout();
+        let pos_st = match &*pos_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("positions not metal"),
+        };
+        let (qwq_st, qwq_l) = qweight_q.storage_and_layout();
+        let qwq_st = match &*qwq_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("qweight_q not metal"),
+        };
+        let (scq_st, scq_l) = scales_q.storage_and_layout();
+        let scq_st = match &*scq_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("scales_q not metal"),
+        };
+        let (biq_st, biq_l) = biases_q.storage_and_layout();
+        let biq_st = match &*biq_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("biases_q not metal"),
+        };
+        let (qwk_st, qwk_l) = qweight_k.storage_and_layout();
+        let qwk_st = match &*qwk_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("qweight_k not metal"),
+        };
+        let (sck_st, sck_l) = scales_k.storage_and_layout();
+        let sck_st = match &*sck_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("scales_k not metal"),
+        };
+        let (bik_st, bik_l) = biases_k.storage_and_layout();
+        let bik_st = match &*bik_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("biases_k not metal"),
+        };
+        let (qwv_st, qwv_l) = qweight_v.storage_and_layout();
+        let qwv_st = match &*qwv_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("qweight_v not metal"),
+        };
+        let (scv_st, scv_l) = scales_v.storage_and_layout();
+        let scv_st = match &*scv_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("scales_v not metal"),
+        };
+        let (biv_st, biv_l) = biases_v.storage_and_layout();
+        let biv_st = match &*biv_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("biases_v not metal"),
+        };
+        let (yq_st, yq_l) = out_q.storage_and_layout();
+        let yq_st = match &*yq_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("y_q not metal"),
+        };
+        let (yk_st, yk_l) = out_k.storage_and_layout();
+        let yk_st = match &*yk_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("y_k not metal"),
+        };
+        let (yv_st, yv_l) = out_v.storage_and_layout();
+        let yv_st = match &*yv_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("y_v not metal"),
+        };
+
+        let x_off = x_l.start_offset() * elem_bytes;
+        let gin_off = gin_l.start_offset() * elem_bytes;
+        let gq_off = gq_l.start_offset() * elem_bytes;
+        let gk_off = gk_l.start_offset() * elem_bytes;
+        let cos_off = cos_l.start_offset() * elem_bytes;
+        let sin_off = sin_l.start_offset() * elem_bytes;
+        let pos_off = pos_l.start_offset() * 4;
+        let qwq_off = qwq_l.start_offset() * 4;
+        let scq_off = scq_l.start_offset() * elem_bytes;
+        let biq_off = biq_l.start_offset() * elem_bytes;
+        let qwk_off = qwk_l.start_offset() * 4;
+        let sck_off = sck_l.start_offset() * elem_bytes;
+        let bik_off = bik_l.start_offset() * elem_bytes;
+        let qwv_off = qwv_l.start_offset() * 4;
+        let scv_off = scv_l.start_offset() * elem_bytes;
+        let biv_off = biv_l.start_offset() * elem_bytes;
+        let yq_off = yq_l.start_offset() * elem_bytes;
+        let yk_off = yk_l.start_offset() * elem_bytes;
+        let yv_off = yv_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("fused_rmsnorm_qkv_rope_decode_g64 encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_rmsnorm_qkv_rope_decode_g64");
+        encoder.set_label("velox.paged.fused_rmsnorm_qkv_rope_decode_g64");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(qwq_st.buffer()), qwq_off);
+        encoder.set_buffer(1, Some(scq_st.buffer()), scq_off);
+        encoder.set_buffer(2, Some(biq_st.buffer()), biq_off);
+        encoder.set_buffer(3, Some(qwk_st.buffer()), qwk_off);
+        encoder.set_buffer(4, Some(sck_st.buffer()), sck_off);
+        encoder.set_buffer(5, Some(bik_st.buffer()), bik_off);
+        encoder.set_buffer(6, Some(qwv_st.buffer()), qwv_off);
+        encoder.set_buffer(7, Some(scv_st.buffer()), scv_off);
+        encoder.set_buffer(8, Some(biv_st.buffer()), biv_off);
+        encoder.set_buffer(9, Some(x_st.buffer()), x_off);
+        encoder.set_buffer(10, Some(yq_st.buffer()), yq_off);
+        encoder.set_buffer(11, Some(yk_st.buffer()), yk_off);
+        encoder.set_buffer(12, Some(yv_st.buffer()), yv_off);
+        encoder.set_buffer(13, Some(gin_st.buffer()), gin_off);
+        encoder.set_buffer(14, Some(gq_st.buffer()), gq_off);
+        encoder.set_buffer(15, Some(gk_st.buffer()), gk_off);
+        encoder.set_buffer(16, Some(cos_st.buffer()), cos_off);
+        encoder.set_buffer(17, Some(sin_st.buffer()), sin_off);
+        encoder.set_buffer(18, Some(pos_st.buffer()), pos_off);
+        encoder.set_bytes(19, &in_vec_size_u);
+        encoder.set_bytes(20, &n_heads_q_u);
+        encoder.set_bytes(21, &n_heads_kv_u);
+        encoder.set_bytes(22, &head_dim_u);
+        encoder.set_bytes(23, &cos_stride_u);
+        encoder.set_bytes(24, &eps_in_f);
+        encoder.set_bytes(25, &eps_qk_f);
+        // Threadgroup memory: x_norm[K] + head_buf[head_dim] + small_scratch[8] floats.
+        let tg_mem_bytes = (k + head_dim + 8) * 4;
+        encoder.set_threadgroup_memory_length(0, tg_mem_bytes);
+
+        let tg_count = MTLSize {
+            width: m,
+            height: num_heads_q + 2 * num_heads_kv,
+            depth: 1,
+        };
+        let threads_per_tg = MTLSize {
+            width: head_dim,
             height: 1,
             depth: 1,
         };
@@ -3259,6 +4284,7 @@ pub fn fused_rmsnorm_gate_up_fast_g64(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("fused_rmsnorm_gate_up_fast_g64 encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_rmsnorm_gate_up_fast_g64");
         encoder.set_label("velox.paged.fused_rmsnorm_gate_up_fast_g64");
         encoder.set_compute_pipeline_state(&pipeline);
         // Slot Q := gate, slot K := up, slot V := unused (n_v=0 → no dispatch).
@@ -3365,6 +4391,7 @@ pub fn fused_swiglu(a: &Tensor, b: &Tensor) -> AnyResult<Tensor> {
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("fused_swiglu encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_swiglu");
         encoder.set_label("velox.paged.fused_swiglu");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(a_st.buffer()), a_off);
@@ -3584,6 +4611,7 @@ pub fn qmm_4bit(
         let encoder = metal_dev
             .command_encoder()
             .map_err(|e| anyhow!("qmm_4bit encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("qmm_4bit");
         encoder.set_label("velox.paged.qmm_4bit");
         encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(x_st.buffer()), x_off);

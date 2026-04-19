@@ -23,7 +23,8 @@ use std::sync::Arc;
 
 #[cfg(all(target_os = "macos", feature = "candle-metal"))]
 use super::metal_kernels::{
-    batched_rope_decode, batched_scatter, paged_decode_attention, paged_prefill_attention,
+    batched_rope_decode, batched_scatter, paged_decode_attention,
+    paged_decode_attention_scatter, paged_prefill_attention,
     ScatterSlot,
 };
 
@@ -680,6 +681,31 @@ impl PagedQwen3Attention {
         #[cfg(all(target_os = "macos", feature = "candle-metal"))]
         decode_meta: Option<&DecodeMeta>,
     ) -> Result<Tensor> {
+        // Sprint 1 / Fusion A — mega-decode path:
+        //   single-dispatch (RMSNorm + Q/K/V proj + per-head q/k norm + RoPE).
+        //   Status: EXPERIMENTAL / opt-in only.  The current matvec geometry
+        //   (1 thread per output channel) loses the simdgroup-cooperative
+        //   `simd_sum` pattern of `fused_rmsnorm_qkv_fast_g64`, so even though
+        //   the fused kernel saves 2 dispatches/layer the per-dispatch GPU cost
+        //   is higher → -1% E2E on Qwen3-0.6B-4bit / M2 Max.  Keep the kernel
+        //   and parity tests so a future matvec refactor (32 simdgroups × 4
+        //   channels) can flip the default.  Opt in with `VELOX_FUSED_QKV_ROPE=1`.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        if std::env::var("VELOX_FUSED_QKV_ROPE").ok().as_deref() == Some("1") {
+            if let Some(meta) = decode_meta {
+                if let Some((q_all, k_all, v_all)) =
+                    self.try_fused_qkv_rope_decode(x_pre_norm, ln, meta)?
+                {
+                    let total = q_all.dim(0)?;
+                    let q_3d = q_all.reshape((total, self.num_heads, self.head_dim))?;
+                    let k_3d = k_all.reshape((total, self.num_kv_heads, self.head_dim))?;
+                    let v_3d = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
+                    return self.forward_decode_fused(
+                        &q_3d, &k_3d, &v_3d, seqs, pages, Some(meta), true,
+                    );
+                }
+            }
+        }
         // Default decode path: single-dispatch 3-way fused RMSNorm + Q/K/V kernel
         // (`fused_rmsnorm_qkv_fast_g64`).  Measured on Qwen3-0.6B-4bit / M2 Max:
         // ~+2% single-stream tok/s vs three 1-way `fused_rmsnorm_qmv_fast_g64`
@@ -777,6 +803,98 @@ impl PagedQwen3Attention {
         Ok(Some((yq.reshape(sq)?, yk.reshape(sk)?, yv.reshape(sv)?)))
     }
 
+    /// Attempt the **mega** fused (RMSNorm + Q/K/V + per-head q_norm/k_norm
+    /// + RoPE) kernel for single-token decode.
+    ///
+    /// Returns `Ok(Some(...))` when every check passes (Metal device,
+    /// 4-bit quantized projections with matching K and group_size=64,
+    /// q_norm/k_norm both present, leading dim = 1).
+    ///
+    /// On success the returned `(Yq, Yk, Yv)` tensors already have:
+    ///   * Yq, Yk : per-head RMSNorm applied + RoPE rotated
+    ///   * Yv     : raw projection output (no norm/rope to apply)
+    ///
+    /// Caller must pass `qk_already_processed=true` to
+    /// `forward_decode_fused` to skip the redundant RoPE block.
+    #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+    fn try_fused_qkv_rope_decode(
+        &self,
+        x_pre_norm: &Tensor,
+        ln: &RmsNorm,
+        meta: &DecodeMeta,
+    ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        use super::metal_kernels::{QMV_FAST_MLX_BLOCK_K, QMV_FAST_MLX_GROUP};
+        let (qn, kn) = match (&self.q_norm, &self.k_norm) {
+            (Some(q), Some(k)) => (q, k),
+            _ => return Ok(None),
+        };
+        let (q, k, v) = match (&self.q_proj, &self.k_proj, &self.v_proj) {
+            (MaybeQLinear::Q(q), MaybeQLinear::Q(k), MaybeQLinear::Q(v)) => (q, k, v),
+            _ => return Ok(None),
+        };
+        if q.bias.is_some() || k.bias.is_some() || v.bias.is_some() {
+            return Ok(None);
+        }
+        if q.group_size != QMV_FAST_MLX_GROUP
+            || k.group_size != QMV_FAST_MLX_GROUP
+            || v.group_size != QMV_FAST_MLX_GROUP
+        {
+            return Ok(None);
+        }
+        if q.in_features != k.in_features || q.in_features != v.in_features {
+            return Ok(None);
+        }
+        let kdim = q.in_features;
+        if kdim % QMV_FAST_MLX_BLOCK_K != 0 {
+            return Ok(None);
+        }
+        if self.head_dim % 32 != 0 {
+            return Ok(None);
+        }
+        if q.out_features != self.num_heads * self.head_dim
+            || k.out_features != self.num_kv_heads * self.head_dim
+            || v.out_features != self.num_kv_heads * self.head_dim
+        {
+            return Ok(None);
+        }
+        let original_shape = x_pre_norm.dims().to_vec();
+        let leading: usize = original_shape[..original_shape.len() - 1].iter().product();
+        if leading != 1 {
+            return Ok(None);
+        }
+        if meta.offsets_t.dims() != [1] {
+            // mega kernel currently single-token; multi-seq decode reuses the
+            // 3-way path until we extend the kernel to N>1.
+            return Ok(None);
+        }
+        let x2d = x_pre_norm.reshape((1, kdim))?.contiguous()?;
+        let (yq, yk, yv) = super::metal_kernels::fused_rmsnorm_qkv_rope_decode_g64(
+            &x2d,
+            ln.weight(),
+            ln.eps() as f32,
+            &q.qweight,
+            &q.scales,
+            &q.biases,
+            &k.qweight,
+            &k.scales,
+            &k.biases,
+            &v.qweight,
+            &v.scales,
+            &v.biases,
+            qn.weight(),
+            kn.weight(),
+            qn.eps() as f32,
+            &self.rotary.cos,
+            &self.rotary.sin,
+            &meta.offsets_t,
+            self.head_dim,
+            self.num_heads,
+            self.num_kv_heads,
+            q.group_size,
+        )?;
+        Ok(Some((yq, yk, yv)))
+    }
+
     fn forward_with_qkv(
         &self,
         x: &Tensor,
@@ -816,7 +934,7 @@ impl PagedQwen3Attention {
                     let k_3d = k_all.reshape((total, self.num_kv_heads, self.head_dim))?;
                     let v_3d = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
                     return self.forward_decode_fused(
-                        &q_3d, &k_3d, &v_3d, seqs, pages, decode_meta,
+                        &q_3d, &k_3d, &v_3d, seqs, pages, decode_meta, false,
                     );
                 }
                 // Prefill path still applies q_norm/k_norm via the standard
@@ -959,6 +1077,10 @@ impl PagedQwen3Attention {
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
         meta: Option<&DecodeMeta>,
+        // Sprint 1 / Fusion A: when true, Q/K already have per-head RMSNorm
+        // and RoPE applied (by `fused_rmsnorm_qkv_rope_decode_g64`), so we
+        // skip the qknorm+rope block.
+        qk_already_processed: bool,
     ) -> Result<Tensor> {
         let n = seqs.len();
         let h_q = self.num_heads;
@@ -985,60 +1107,83 @@ impl PagedQwen3Attention {
             }
         };
 
-        // Fold per-head RMSNorm (Qwen3 q_norm/k_norm) into RoPE when present:
-        // saves 2 dispatches per layer.  For models without q_norm/k_norm
-        // (Llama / Mistral / Gemma) we keep the plain RoPE-only kernel.
-        match (&self.q_norm, &self.k_norm) {
-            (Some(qn), Some(kn)) => {
-                super::metal_kernels::fused_rmsnorm_rope_decode(
-                    &q_packed,
-                    qn.weight(),
-                    &self.rotary.cos,
-                    &self.rotary.sin,
-                    &meta.offsets_t,
-                    qn.eps() as f32,
-                )?;
-                super::metal_kernels::fused_rmsnorm_rope_decode(
-                    &k_packed,
-                    kn.weight(),
-                    &self.rotary.cos,
-                    &self.rotary.sin,
-                    &meta.offsets_t,
-                    kn.eps() as f32,
-                )?;
-            }
-            _ => {
-                batched_rope_decode(
-                    &q_packed,
-                    &self.rotary.cos,
-                    &self.rotary.sin,
-                    &meta.offsets_t,
-                )?;
-                batched_rope_decode(
-                    &k_packed,
-                    &self.rotary.cos,
-                    &self.rotary.sin,
-                    &meta.offsets_t,
-                )?;
+        if !qk_already_processed {
+            // Fold per-head RMSNorm (Qwen3 q_norm/k_norm) into RoPE when present:
+            // saves 2 dispatches per layer.  For models without q_norm/k_norm
+            // (Llama / Mistral / Gemma) we keep the plain RoPE-only kernel.
+            match (&self.q_norm, &self.k_norm) {
+                (Some(qn), Some(kn)) => {
+                    super::metal_kernels::fused_rmsnorm_rope_decode(
+                        &q_packed,
+                        qn.weight(),
+                        &self.rotary.cos,
+                        &self.rotary.sin,
+                        &meta.offsets_t,
+                        qn.eps() as f32,
+                    )?;
+                    super::metal_kernels::fused_rmsnorm_rope_decode(
+                        &k_packed,
+                        kn.weight(),
+                        &self.rotary.cos,
+                        &self.rotary.sin,
+                        &meta.offsets_t,
+                        kn.eps() as f32,
+                    )?;
+                }
+                _ => {
+                    batched_rope_decode(
+                        &q_packed,
+                        &self.rotary.cos,
+                        &self.rotary.sin,
+                        &meta.offsets_t,
+                    )?;
+                    batched_rope_decode(
+                        &k_packed,
+                        &self.rotary.cos,
+                        &self.rotary.sin,
+                        &meta.offsets_t,
+                    )?;
+                }
             }
         }
 
         let k_pool = pages.layer_k_pool(self.layer_idx);
         let v_pool = pages.layer_v_pool(self.layer_idx);
 
-        batched_scatter(k_pool, &k_packed, &meta.page_ids_t, &meta.slots_t)?;
-        batched_scatter(v_pool, &v_packed, &meta.page_ids_t, &meta.slots_t)?;
-
         let scale = 1.0 / (d as f32).sqrt();
-        let attn_out = paged_decode_attention(
-            &q_packed,
-            k_pool,
-            v_pool,
-            &meta.block_table_t,
-            &meta.kv_lens_t,
-            scale,
-            self.sliding_window,
-        )?; // [N, H_q, D]
+
+        // Sprint 1 / Fusion B: when VELOX_FUSED_DECODE_SCATTER=1, fold the two
+        // K/V batched_scatter dispatches into the decode_attention kernel
+        // itself (saves 2 dispatches/layer = 56 dispatches/token on
+        // Qwen3-0.6B).
+        let attn_out = if std::env::var("VELOX_FUSED_DECODE_SCATTER").ok().as_deref() == Some("1")
+        {
+            paged_decode_attention_scatter(
+                &q_packed,
+                k_pool,
+                v_pool,
+                &k_packed,
+                &v_packed,
+                &meta.page_ids_t,
+                &meta.slots_t,
+                &meta.block_table_t,
+                &meta.kv_lens_t,
+                scale,
+                self.sliding_window,
+            )?
+        } else {
+            batched_scatter(k_pool, &k_packed, &meta.page_ids_t, &meta.slots_t)?;
+            batched_scatter(v_pool, &v_packed, &meta.page_ids_t, &meta.slots_t)?;
+            paged_decode_attention(
+                &q_packed,
+                k_pool,
+                v_pool,
+                &meta.block_table_t,
+                &meta.kv_lens_t,
+                scale,
+                self.sliding_window,
+            )?
+        }; // [N, H_q, D]
 
         // 6) o_proj.
         let attn_out = attn_out.reshape((n, h_q * d))?.to_dtype(dtype)?;
@@ -1414,6 +1559,13 @@ impl PagedQwen3 {
         let total = step.input_ids.dim(0)?;
         debug_assert_eq!(total, step.seqs.iter().map(|s| s.new_tokens).sum::<usize>());
 
+        // Phase 1 profiler: track wall time of the forward when VELOX_PROFILE=1.
+        let _profile_start = if super::profiler::enabled() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+
         let mut h = self.embed_tokens.forward(step.input_ids)?; // [total, hidden]
 
         // Build per-step decode metadata ONCE and reuse across all layers.
@@ -1444,6 +1596,14 @@ impl PagedQwen3 {
         }
         let last = Tensor::cat(&last_hs, 0)?; // [num_reqs, hidden]
         let logits = self.lm_head.forward(&last)?;
+
+        // Phase 1: per-token dispatch breakdown + wall-time.
+        if let Some(t0) = _profile_start {
+            let wall_us = t0.elapsed().as_micros() as u64;
+            super::profiler::record_forward_wall(wall_us, step.seqs.len());
+            super::profiler::maybe_dump();
+        }
+
         Ok(logits)
     }
 
