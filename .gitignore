@@ -4,3 +4,4 @@ target/
 .idea/
 .vscode/
 *.log
+bench_results.json

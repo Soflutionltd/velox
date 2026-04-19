@@ -129,6 +129,55 @@ impl MaybeQLinear {
             MaybeQLinear::Q(q) => q.forward(x),
         }
     }
+
+    /// Fused RMSNorm + projection.  Equivalent to:
+    ///
+    /// ```ignore
+    /// let h = rmsnorm.forward(x)?;
+    /// self.forward(&h)
+    /// ```
+    ///
+    /// but skips materialising `h` in DRAM when the fused Metal kernel
+    /// is eligible (M=1 single-token decode, 4-bit quantized weights with
+    /// group_size=64, K%512==0, N%8==0, no bias).  Falls back to the
+    /// chained ops in every other case (prefill, plain Linear, etc.).
+    #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+    pub fn forward_fused_rmsnorm(&self, x: &Tensor, rmsnorm: &RmsNorm) -> Result<Tensor> {
+        if let MaybeQLinear::Q(q) = self {
+            if q.bias.is_none()
+                && q.group_size == super::metal_kernels::QMV_FAST_MLX_GROUP
+                && q.in_features % super::metal_kernels::QMV_FAST_MLX_BLOCK_K == 0
+                && q.out_features % super::metal_kernels::QMV_FAST_MLX_ROWS_PER_TG == 0
+            {
+                let original_shape = x.dims().to_vec();
+                let leading: usize =
+                    original_shape[..original_shape.len() - 1].iter().product();
+                if leading == 1 {
+                    let x2d = x.reshape((1, q.in_features))?.contiguous()?;
+                    let y = super::metal_kernels::fused_rmsnorm_qmv_fast_g64(
+                        &x2d,
+                        rmsnorm.weight(),
+                        rmsnorm.eps() as f32,
+                        &q.qweight,
+                        &q.scales,
+                        &q.biases,
+                        q.group_size,
+                    )?;
+                    let mut new_shape = original_shape;
+                    *new_shape.last_mut().unwrap() = q.out_features;
+                    return Ok(y.reshape(new_shape)?);
+                }
+            }
+        }
+        let h = rmsnorm.forward(x)?;
+        self.forward(&h)
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+    pub fn forward_fused_rmsnorm(&self, x: &Tensor, rmsnorm: &RmsNorm) -> Result<Tensor> {
+        let h = rmsnorm.forward(x)?;
+        self.forward(&h)
+    }
 }
 
 /// 4-bit MLX-quantized linear layer.
@@ -339,6 +388,21 @@ impl Module for Qwen3MLP {
     }
 }
 
+impl Qwen3MLP {
+    /// Equivalent to `self.forward(&ln.forward(x)?)`, but uses the fused
+    /// `RMSNorm + qmv_fast` Metal kernel for `gate_proj` and `up_proj`
+    /// when eligible (single-token decode + 4-bit weights).
+    fn forward_pre_norm(&self, x: &Tensor, ln: &RmsNorm) -> Result<Tensor> {
+        let lhs = self
+            .gate_proj
+            .forward_fused_rmsnorm(x, ln)?
+            .apply(&self.act_fn)?;
+        let rhs = self.up_proj.forward_fused_rmsnorm(x, ln)?;
+        let h = (lhs * rhs)?;
+        self.down_proj.forward(&h)
+    }
+}
+
 #[derive(Debug)]
 struct PagedQwen3Attention {
     q_proj: MaybeQLinear,
@@ -421,13 +485,121 @@ impl PagedQwen3Attention {
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
     ) -> Result<Tensor> {
-        let total = x.dim(0)?;
-        debug_assert_eq!(total, seqs.iter().map(|s| s.new_tokens).sum::<usize>());
-
-        // 1. Project Q, K, V for the new tokens. Shapes: [total, n_h*d], [total, n_kv*d].
         let q_all = self.q_proj.forward(x)?;
         let k_all = self.k_proj.forward(x)?;
         let v_all = self.v_proj.forward(x)?;
+        self.forward_with_qkv(x, q_all, k_all, v_all, seqs, pages)
+    }
+
+    /// Same semantics as `self.forward(&ln.forward(x_pre_norm)?, seqs, pages)`
+    /// but uses the fused `RMSNorm + qmv_fast` Metal kernel for the Q/K/V
+    /// projections when eligible (M=1 single-token decode).  For prefill
+    /// (M>1) the fused projection kernel is not eligible; we fall back to
+    /// the chained path so correctness is preserved.
+    fn forward_pre_norm(
+        &self,
+        x_pre_norm: &Tensor,
+        ln: &RmsNorm,
+        seqs: &[SeqSlice<'_>],
+        pages: &PagedKvCache,
+    ) -> Result<Tensor> {
+        // Default decode path: three `fused_rmsnorm_qmv_fast_g64` dispatches (Q, K, V).
+        // A single-dispatch 3-way kernel (`fused_rmsnorm_qkv_fast_g64`) wins on isolated
+        // microbenches for GQA shapes but regressed end-to-end single-stream tok/s on
+        // Apple Silicon (occupancy / scheduler effects vs three smaller grids).  Keep it
+        // opt-in until we profile per-chip: `VELOX_FUSED_QKV=1`.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        if std::env::var("VELOX_FUSED_QKV").ok().as_deref() == Some("1") {
+            if let Some((q_all, k_all, v_all)) = self.try_fused_qkv_pre_norm(x_pre_norm, ln)? {
+                return self.forward_with_qkv(x_pre_norm, q_all, k_all, v_all, seqs, pages);
+            }
+        }
+        let q_all = self.q_proj.forward_fused_rmsnorm(x_pre_norm, ln)?;
+        let k_all = self.k_proj.forward_fused_rmsnorm(x_pre_norm, ln)?;
+        let v_all = self.v_proj.forward_fused_rmsnorm(x_pre_norm, ln)?;
+        self.forward_with_qkv(x_pre_norm, q_all, k_all, v_all, seqs, pages)
+    }
+
+    /// Attempt the 3-way fused RMSNorm + Q/K/V projection kernel.
+    ///
+    /// Returns `Ok(Some((Yq, Yk, Yv)))` when every eligibility check passes,
+    /// `Ok(None)` when the caller should fall back to the chained path.
+    /// All three projections must be 4-bit `QLinear` with matching K, no
+    /// additive bias, group_size=64, and the leading batch dim must be 1.
+    #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+    fn try_fused_qkv_pre_norm(
+        &self,
+        x_pre_norm: &Tensor,
+        ln: &RmsNorm,
+    ) -> Result<Option<(Tensor, Tensor, Tensor)>> {
+        use super::metal_kernels::{
+            QMV_FAST_MLX_BLOCK_K, QMV_FAST_MLX_GROUP, QMV_FAST_MLX_ROWS_PER_TG,
+        };
+        let (q, k, v) = match (&self.q_proj, &self.k_proj, &self.v_proj) {
+            (MaybeQLinear::Q(q), MaybeQLinear::Q(k), MaybeQLinear::Q(v)) => (q, k, v),
+            _ => return Ok(None),
+        };
+        if q.bias.is_some() || k.bias.is_some() || v.bias.is_some() {
+            return Ok(None);
+        }
+        if q.group_size != QMV_FAST_MLX_GROUP
+            || k.group_size != QMV_FAST_MLX_GROUP
+            || v.group_size != QMV_FAST_MLX_GROUP
+        {
+            return Ok(None);
+        }
+        if q.in_features != k.in_features || q.in_features != v.in_features {
+            return Ok(None);
+        }
+        let kdim = q.in_features;
+        if kdim % QMV_FAST_MLX_BLOCK_K != 0
+            || q.out_features % QMV_FAST_MLX_ROWS_PER_TG != 0
+            || k.out_features % QMV_FAST_MLX_ROWS_PER_TG != 0
+            || v.out_features % QMV_FAST_MLX_ROWS_PER_TG != 0
+        {
+            return Ok(None);
+        }
+        let original_shape = x_pre_norm.dims().to_vec();
+        let leading: usize = original_shape[..original_shape.len() - 1].iter().product();
+        if leading != 1 {
+            return Ok(None);
+        }
+        let x2d = x_pre_norm.reshape((1, kdim))?.contiguous()?;
+        let (yq, yk, yv) = super::metal_kernels::fused_rmsnorm_qkv_fast_g64(
+            &x2d,
+            ln.weight(),
+            ln.eps() as f32,
+            &q.qweight,
+            &q.scales,
+            &q.biases,
+            &k.qweight,
+            &k.scales,
+            &k.biases,
+            &v.qweight,
+            &v.scales,
+            &v.biases,
+            q.group_size,
+        )?;
+        let mut sq = original_shape.clone();
+        let mut sk = original_shape.clone();
+        let mut sv = original_shape;
+        *sq.last_mut().unwrap() = q.out_features;
+        *sk.last_mut().unwrap() = k.out_features;
+        *sv.last_mut().unwrap() = v.out_features;
+        Ok(Some((yq.reshape(sq)?, yk.reshape(sk)?, yv.reshape(sv)?)))
+    }
+
+    fn forward_with_qkv(
+        &self,
+        x: &Tensor,
+        q_all: Tensor,
+        k_all: Tensor,
+        v_all: Tensor,
+        seqs: &[SeqSlice<'_>],
+        pages: &PagedKvCache,
+    ) -> Result<Tensor> {
+        let total = x.dim(0)?;
+        debug_assert_eq!(total, seqs.iter().map(|s| s.new_tokens).sum::<usize>());
 
         // 2. Per-head RMSNorm on Q and K (Qwen3-only). For Llama /
         //    Mistral / Gemma, q_norm/k_norm are None and we skip
@@ -930,11 +1102,13 @@ impl DecoderLayer {
     }
 
     fn forward(&self, x: &Tensor, seqs: &[SeqSlice<'_>], pages: &PagedKvCache) -> Result<Tensor> {
-        let h = self.ln1.forward(x)?;
-        let h = self.self_attn.forward(&h, seqs, pages)?;
+        // Pass `x` (pre-norm) directly into the attention block; it will
+        // call the fused `RMSNorm + qmv_fast` kernel for Q/K/V projections
+        // on the M=1 hot path and fall back to the chained ops otherwise.
+        let h = self.self_attn.forward_pre_norm(x, &self.ln1, seqs, pages)?;
         let x = (x + h)?;
-        let h2 = self.ln2.forward(&x)?;
-        let h2 = h2.apply(&self.mlp)?;
+        // Same pattern for the MLP (gate/up projections).
+        let h2 = self.mlp.forward_pre_norm(&x, &self.ln2)?;
         (x + h2).map_err(Into::into)
     }
 }

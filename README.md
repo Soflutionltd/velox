@@ -239,6 +239,8 @@ The schema lives in [`proto/velox.proto`](./proto/velox.proto). Generate clients
 | mistral.rs | `--features mistralrs` | Drop-in fallback for any HF text model. Bypasses the paged scheduler. |
 | llama.cpp | `--features llamacpp` | Stub. Slated for non-Apple platforms. |
 
+**Fusion (Metal decode):** `VELOX_FUSED_QKV=1` enables one dispatch for fused RMSNorm + Q/K/V int4 projections (`fused_rmsnorm_qkv_fast_g64`). Default is **off** so the server uses three `fused_rmsnorm_qmv_fast_g64` dispatches, which currently yields better single-stream tok/s on typical Apple Silicon; set the variable to experiment or profile.
+
 ---
 
 ## Roadmap
@@ -251,7 +253,7 @@ The schema lives in [`proto/velox.proto`](./proto/velox.proto). Generate clients
 4. ☐ **Port `qmm_t_aligned_n_b`** tiled GEMM for prefill (commit 4/6)
 5. ☐ **Port `qmv_quad`** quad-axis dispatch (commit 5/6)
 6. ☐ **Port full MLX dispatcher** + remove opt-in flag (commit 6/6)
-7. ☐ **Fused decode layer kernels** — one Metal dispatch per layer instead of ~14
+7. 🔄 **Fused decode kernels** — per-projection `fused_rmsnorm_qmv_fast_g64` is on the default path; optional **3-way Q/K/V** (`VELOX_FUSED_QKV=1`, `fused_rmsnorm_qkv_fast_g64`) for profiling; full **one-dispatch-per-layer** still TODO
 8. ✅ **GPU-side batched argmax** — single sync per step instead of N (greedy fast path), +16% throughput at 16 users
 
 ### Concurrent perf (push the lead further)
