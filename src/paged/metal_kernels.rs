@@ -1267,6 +1267,35 @@ kernel void NAME(                                                               
 MLX_FUSED_RMSNORM_QKV_FAST_4BIT_G64(fused_rmsnorm_qkv_fast_g64_f32,  float)
 MLX_FUSED_RMSNORM_QKV_FAST_4BIT_G64(fused_rmsnorm_qkv_fast_g64_f16,  half)
 MLX_FUSED_RMSNORM_QKV_FAST_4BIT_G64(fused_rmsnorm_qkv_fast_g64_bf16, bfloat)
+
+// =====================================================================
+//   fused_swiglu — y[i] = silu(a[i]) * b[i] in one dispatch.
+//
+// Replaces the canonical SwiGLU pair `(silu(gate) * up)` (= 2 elementwise
+// dispatches in Candle) with a single Metal pass.  Saves ~1 dispatch per
+// MLP layer; for Qwen3-0.6B that's 28 dispatches per decode token.
+//
+// Numerically: silu(x) = x * sigmoid(x), computed in fp32 then cast back
+// to T to match Candle's `Activation::Silu` precision.
+// =====================================================================
+#define FUSED_SWIGLU(NAME, T)                                                      \
+kernel void NAME(                                                                  \
+    device const T  *a [[buffer(0)]],                                              \
+    device const T  *b [[buffer(1)]],                                              \
+    device       T  *y [[buffer(2)]],                                              \
+    constant uint   &n [[buffer(3)]],                                              \
+    uint gid           [[thread_position_in_grid]]                                 \
+) {                                                                                \
+    if (gid >= n) return;                                                          \
+    float av = (float)a[gid];                                                      \
+    float bv = (float)b[gid];                                                      \
+    float silu = av / (1.f + exp(-av));                                            \
+    y[gid] = (T)(silu * bv);                                                       \
+}
+
+FUSED_SWIGLU(fused_swiglu_f32,  float)
+FUSED_SWIGLU(fused_swiglu_f16,  half)
+FUSED_SWIGLU(fused_swiglu_bf16, bfloat)
 "#;
 
 /// Per-process cache of compiled MSL libraries / pipelines, keyed by the
@@ -2306,6 +2335,16 @@ fn fused_rmsnorm_qkv_fast_g64_kernel_name(dtype: DType) -> AnyResult<&'static st
     })
 }
 
+/// Fused SwiGLU (`silu(a) * b`) kernel name lookup.
+fn fused_swiglu_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "fused_swiglu_f32",
+        DType::F16 => "fused_swiglu_f16",
+        DType::BF16 => "fused_swiglu_bf16",
+        other => bail!("fused_swiglu: unsupported dtype {other:?}"),
+    })
+}
+
 /// K block size of `qmv_fast_mlx_g64` (= values_per_thread × SIMD_SIZE).
 /// K must be a multiple of this for the kernel to be eligible.
 pub(crate) const QMV_FAST_MLX_BLOCK_K: usize = 512;
@@ -2814,6 +2853,90 @@ pub fn fused_rmsnorm_qkv_fast_g64(
         drop(encoder);
     }
     Ok((out_q, out_k, out_v))
+}
+
+/// Fused SwiGLU: `y = silu(a) * b` in a single Metal dispatch.
+///
+/// Replaces Candle's two-dispatch sequence
+///   `(a.apply(&Activation::Silu)? * b)?`
+/// with one elementwise pass.  `a` and `b` must be contiguous tensors of
+/// identical shape and dtype; the result has the same shape/dtype.
+///
+/// Saves one dispatch per MLP layer at decode time (28 dispatches per
+/// token for Qwen3-0.6B).
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+pub fn fused_swiglu(a: &Tensor, b: &Tensor) -> AnyResult<Tensor> {
+    let device = a.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("fused_swiglu requires Metal device"),
+    };
+    if a.dtype() != b.dtype() {
+        bail!(
+            "fused_swiglu: dtype mismatch a={:?} b={:?}",
+            a.dtype(),
+            b.dtype()
+        );
+    }
+    if a.shape() != b.shape() {
+        bail!(
+            "fused_swiglu: shape mismatch a={:?} b={:?}",
+            a.shape(),
+            b.shape()
+        );
+    }
+    let n: usize = a.elem_count();
+    let dtype = a.dtype();
+    let elem_bytes = dtype.size_in_bytes();
+    let out = Tensor::zeros(a.shape(), dtype, &device)?;
+    let fn_name = fused_swiglu_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let n_u = n as u32;
+
+    {
+        let (a_st, a_l) = a.storage_and_layout();
+        let a_st = match &*a_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_swiglu: a not metal"),
+        };
+        let (b_st, b_l) = b.storage_and_layout();
+        let b_st = match &*b_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_swiglu: b not metal"),
+        };
+        let (y_st, y_l) = out.storage_and_layout();
+        let y_st = match &*y_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_swiglu: y not metal"),
+        };
+        let a_off = a_l.start_offset() * elem_bytes;
+        let b_off = b_l.start_offset() * elem_bytes;
+        let y_off = y_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("fused_swiglu encoder: {e}"))?;
+        encoder.set_label("velox.paged.fused_swiglu");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(a_st.buffer()), a_off);
+        encoder.set_buffer(1, Some(b_st.buffer()), b_off);
+        encoder.set_buffer(2, Some(y_st.buffer()), y_off);
+        encoder.set_bytes(3, &n_u);
+
+        let grid = MTLSize {
+            width: n,
+            height: 1,
+            depth: 1,
+        };
+        let tg = MTLSize {
+            width: std::cmp::min(n, 256),
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_threads(grid, tg);
+        drop(encoder);
+    }
+    Ok(out)
 }
 
 /// Int4 weight × FP activation matmul (MLX-quant format).

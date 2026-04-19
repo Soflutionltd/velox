@@ -317,6 +317,82 @@ impl SeqSlice<'_> {
     }
 }
 
+/// Per-step decode metadata, computed once per forward and reused by every
+/// layer's fused decode kernel.
+///
+/// Without this, `forward_decode_fused` rebuilds 5 small `Tensor::from_vec`
+/// per layer (offsets, page_ids, slots, block_table, kv_lens) — each one
+/// forces an alloc + host→device memcpy + Metal dispatch.  For Qwen3-0.6B
+/// (28 layers) that's ~140 redundant dispatches per token, at 1×N seq.
+///
+/// Built only on the **pure-decode** fast path (every seq has `n_new == 1`)
+/// since the prefill path has variable-length per-token metadata.
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+#[derive(Debug)]
+pub struct DecodeMeta {
+    /// Per-seq absolute KV offset (= position of the new token). Shape `[N]`, u32.
+    pub offsets_t: Tensor,
+    /// Per-seq page id where the new token's K/V will be written. Shape `[N]`, u32.
+    pub page_ids_t: Tensor,
+    /// Per-seq slot within the page. Shape `[N]`, u32.
+    pub slots_t: Tensor,
+    /// Per-seq KV length AFTER appending this token (= `kv_offset + 1`). Shape `[N]`, u32.
+    pub kv_lens_t: Tensor,
+    /// Block table for paged attention. Shape `[N, max_blocks]`, u32.
+    pub block_table_t: Tensor,
+}
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+impl DecodeMeta {
+    /// Returns `Some(meta)` when every seq has `n_new == 1`, else `None`
+    /// (the per-layer paths handle the heterogeneous case themselves).
+    pub fn try_build(
+        seqs: &[SeqSlice<'_>],
+        page_size: usize,
+        device: &Device,
+    ) -> Result<Option<Self>> {
+        if seqs.is_empty() || seqs.iter().any(|s| s.new_tokens != 1) {
+            return Ok(None);
+        }
+        let n = seqs.len();
+        let mut offsets = Vec::with_capacity(n);
+        let mut page_ids = Vec::with_capacity(n);
+        let mut slots = Vec::with_capacity(n);
+        let mut kv_lens = Vec::with_capacity(n);
+        for seq in seqs {
+            let pos = seq.kv_offset;
+            let page_block = pos / page_size;
+            let slot = (pos % page_size) as u32;
+            let page_id = *seq.block_table.get(page_block).ok_or_else(|| {
+                anyhow!(
+                    "DecodeMeta::try_build: block_table too short: pos={} needs block {}, have {}",
+                    pos,
+                    page_block,
+                    seq.block_table.len()
+                )
+            })?;
+            offsets.push(pos as u32);
+            page_ids.push(page_id);
+            slots.push(slot);
+            kv_lens.push((pos + 1) as u32);
+        }
+        let max_blocks = seqs.iter().map(|s| s.block_table.len()).max().unwrap_or(1);
+        let mut bt = vec![0u32; n * max_blocks];
+        for (i, seq) in seqs.iter().enumerate() {
+            for (j, b) in seq.block_table.iter().enumerate() {
+                bt[i * max_blocks + j] = *b;
+            }
+        }
+        Ok(Some(DecodeMeta {
+            offsets_t: Tensor::from_vec(offsets, n, device)?,
+            page_ids_t: Tensor::from_vec(page_ids, n, device)?,
+            slots_t: Tensor::from_vec(slots, n, device)?,
+            kv_lens_t: Tensor::from_vec(kv_lens, n, device)?,
+            block_table_t: Tensor::from_vec(bt, (n, max_blocks), device)?,
+        }))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RotaryEmbedding {
     sin: Tensor,
@@ -391,14 +467,24 @@ impl Module for Qwen3MLP {
 impl Qwen3MLP {
     /// Equivalent to `self.forward(&ln.forward(x)?)`, but uses the fused
     /// `RMSNorm + qmv_fast` Metal kernel for `gate_proj` and `up_proj`
-    /// when eligible (single-token decode + 4-bit weights).
+    /// when eligible (single-token decode + 4-bit weights), and the fused
+    /// SwiGLU kernel (`silu(gate) * up` in one dispatch) when activation
+    /// is `Silu`.
     fn forward_pre_norm(&self, x: &Tensor, ln: &RmsNorm) -> Result<Tensor> {
-        let lhs = self
-            .gate_proj
-            .forward_fused_rmsnorm(x, ln)?
-            .apply(&self.act_fn)?;
-        let rhs = self.up_proj.forward_fused_rmsnorm(x, ln)?;
-        let h = (lhs * rhs)?;
+        let gate = self.gate_proj.forward_fused_rmsnorm(x, ln)?;
+        let up = self.up_proj.forward_fused_rmsnorm(x, ln)?;
+        // SwiGLU = silu(gate) * up. On Metal with Silu activation, fold the
+        // two elementwise dispatches (apply + mul) into one kernel.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        let h = if matches!(self.act_fn, Activation::Silu)
+            && matches!(x.device(), candle_core::Device::Metal(_))
+        {
+            super::metal_kernels::fused_swiglu(&gate, &up)?
+        } else {
+            (gate.apply(&self.act_fn)? * up)?
+        };
+        #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+        let h = (gate.apply(&self.act_fn)? * up)?;
         self.down_proj.forward(&h)
     }
 }
@@ -488,7 +574,16 @@ impl PagedQwen3Attention {
         let q_all = self.q_proj.forward(x)?;
         let k_all = self.k_proj.forward(x)?;
         let v_all = self.v_proj.forward(x)?;
-        self.forward_with_qkv(x, q_all, k_all, v_all, seqs, pages)
+        self.forward_with_qkv(
+            x,
+            q_all,
+            k_all,
+            v_all,
+            seqs,
+            pages,
+            #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+            None,
+        )
     }
 
     /// Same semantics as `self.forward(&ln.forward(x_pre_norm)?, seqs, pages)`
@@ -502,22 +597,35 @@ impl PagedQwen3Attention {
         ln: &RmsNorm,
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
-    ) -> Result<Tensor> {
-        // Default decode path: three `fused_rmsnorm_qmv_fast_g64` dispatches (Q, K, V).
-        // A single-dispatch 3-way kernel (`fused_rmsnorm_qkv_fast_g64`) wins on isolated
-        // microbenches for GQA shapes but regressed end-to-end single-stream tok/s on
-        // Apple Silicon (occupancy / scheduler effects vs three smaller grids).  Keep it
-        // opt-in until we profile per-chip: `VELOX_FUSED_QKV=1`.
         #[cfg(all(target_os = "macos", feature = "candle-metal"))]
-        if std::env::var("VELOX_FUSED_QKV").ok().as_deref() == Some("1") {
+        decode_meta: Option<&DecodeMeta>,
+    ) -> Result<Tensor> {
+        // Default decode path: single-dispatch 3-way fused RMSNorm + Q/K/V kernel
+        // (`fused_rmsnorm_qkv_fast_g64`).  Measured on Qwen3-0.6B-4bit / M2 Max:
+        // ~+2% single-stream tok/s vs three 1-way `fused_rmsnorm_qmv_fast_g64`
+        // dispatches.  Set `VELOX_FUSED_QKV=0` to fall back to the 1-way path
+        // (e.g. for A/B comparison or if a future model regresses).
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        if std::env::var("VELOX_FUSED_QKV").ok().as_deref() != Some("0") {
             if let Some((q_all, k_all, v_all)) = self.try_fused_qkv_pre_norm(x_pre_norm, ln)? {
-                return self.forward_with_qkv(x_pre_norm, q_all, k_all, v_all, seqs, pages);
+                return self.forward_with_qkv(
+                    x_pre_norm, q_all, k_all, v_all, seqs, pages, decode_meta,
+                );
             }
         }
         let q_all = self.q_proj.forward_fused_rmsnorm(x_pre_norm, ln)?;
         let k_all = self.k_proj.forward_fused_rmsnorm(x_pre_norm, ln)?;
         let v_all = self.v_proj.forward_fused_rmsnorm(x_pre_norm, ln)?;
-        self.forward_with_qkv(x_pre_norm, q_all, k_all, v_all, seqs, pages)
+        self.forward_with_qkv(
+            x_pre_norm,
+            q_all,
+            k_all,
+            v_all,
+            seqs,
+            pages,
+            #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+            decode_meta,
+        )
     }
 
     /// Attempt the 3-way fused RMSNorm + Q/K/V projection kernel.
@@ -597,6 +705,8 @@ impl PagedQwen3Attention {
         v_all: Tensor,
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        decode_meta: Option<&DecodeMeta>,
     ) -> Result<Tensor> {
         let total = x.dim(0)?;
         debug_assert_eq!(total, seqs.iter().map(|s| s.new_tokens).sum::<usize>());
@@ -644,7 +754,9 @@ impl PagedQwen3Attention {
             if metal_ok && !seqs.is_empty() {
                 let pure_decode = seqs.iter().all(|s| s.new_tokens == 1);
                 if pure_decode {
-                    return self.forward_decode_fused(&q_all, &k_all, &v_all, seqs, pages);
+                    return self.forward_decode_fused(
+                        &q_all, &k_all, &v_all, seqs, pages, decode_meta,
+                    );
                 }
                 return self.forward_prefill_fused(&q_all, &k_all, &v_all, seqs, pages);
             }
@@ -738,13 +850,13 @@ impl PagedQwen3Attention {
         v_all: &Tensor,
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
+        meta: Option<&DecodeMeta>,
     ) -> Result<Tensor> {
         let n = seqs.len();
         let h_q = self.num_heads;
         let d = self.head_dim;
         let device = q_all.device();
         let dtype = q_all.dtype();
-        let page_size = pages.page_size();
 
         // 1+2) Per-seq RoPE on Q and K via the batched in-place kernel.
         //      We need contiguous [N, H, D] tensors. q_all/k_all are already
@@ -753,58 +865,34 @@ impl PagedQwen3Attention {
         let k_packed = k_all.contiguous()?;
         let v_packed = v_all.contiguous()?;
 
-        let offsets: Vec<u32> = seqs.iter().map(|s| s.kv_offset as u32).collect();
-        let offsets_t = Tensor::from_vec(offsets, n, device)?;
+        // Use the shared per-step metadata when available (28× cheaper across
+        // a Qwen3-0.6B forward pass), else recompute locally.
+        let local_meta;
+        let meta = match meta {
+            Some(m) => m,
+            None => {
+                local_meta = DecodeMeta::try_build(seqs, pages.page_size(), device)?
+                    .ok_or_else(|| anyhow!("forward_decode_fused requires pure-decode batch"))?;
+                &local_meta
+            }
+        };
 
-        batched_rope_decode(&q_packed, &self.rotary.cos, &self.rotary.sin, &offsets_t)?;
-        batched_rope_decode(&k_packed, &self.rotary.cos, &self.rotary.sin, &offsets_t)?;
-
-        // 3+4) Build (page_id, slot) per seq and batch-scatter K/V.
-        let mut page_ids = Vec::with_capacity(n);
-        let mut slots = Vec::with_capacity(n);
-        for seq in seqs {
-            let logical_pos = seq.kv_offset;
-            let page_block = logical_pos / page_size;
-            let slot = (logical_pos % page_size) as u32;
-            let page_id = *seq.block_table.get(page_block).ok_or_else(|| {
-                anyhow!(
-                    "fused decode: block_table too short: pos={} needs block {}, have {}",
-                    logical_pos,
-                    page_block,
-                    seq.block_table.len()
-                )
-            })?;
-            page_ids.push(page_id);
-            slots.push(slot);
-        }
-        let page_ids_t = Tensor::from_vec(page_ids, n, device)?;
-        let slots_t = Tensor::from_vec(slots, n, device)?;
+        batched_rope_decode(&q_packed, &self.rotary.cos, &self.rotary.sin, &meta.offsets_t)?;
+        batched_rope_decode(&k_packed, &self.rotary.cos, &self.rotary.sin, &meta.offsets_t)?;
 
         let k_pool = pages.layer_k_pool(self.layer_idx);
         let v_pool = pages.layer_v_pool(self.layer_idx);
 
-        batched_scatter(k_pool, &k_packed, &page_ids_t, &slots_t)?;
-        batched_scatter(v_pool, &v_packed, &page_ids_t, &slots_t)?;
-
-        // 5) Block table + kv_lens for the fused attention kernel.
-        let max_blocks = seqs.iter().map(|s| s.block_table.len()).max().unwrap_or(1);
-        let mut bt = vec![0u32; n * max_blocks];
-        for (i, seq) in seqs.iter().enumerate() {
-            for (j, b) in seq.block_table.iter().enumerate() {
-                bt[i * max_blocks + j] = *b;
-            }
-        }
-        let block_table = Tensor::from_vec(bt, (n, max_blocks), device)?;
-        let kv_lens: Vec<u32> = seqs.iter().map(|s| (s.kv_offset + 1) as u32).collect();
-        let kv_lens_t = Tensor::from_vec(kv_lens, n, device)?;
+        batched_scatter(k_pool, &k_packed, &meta.page_ids_t, &meta.slots_t)?;
+        batched_scatter(v_pool, &v_packed, &meta.page_ids_t, &meta.slots_t)?;
 
         let scale = 1.0 / (d as f32).sqrt();
         let attn_out = paged_decode_attention(
             &q_packed,
             k_pool,
             v_pool,
-            &block_table,
-            &kv_lens_t,
+            &meta.block_table_t,
+            &meta.kv_lens_t,
             scale,
             self.sliding_window,
         )?; // [N, H_q, D]
@@ -1101,11 +1189,25 @@ impl DecoderLayer {
         })
     }
 
-    fn forward(&self, x: &Tensor, seqs: &[SeqSlice<'_>], pages: &PagedKvCache) -> Result<Tensor> {
+    fn forward(
+        &self,
+        x: &Tensor,
+        seqs: &[SeqSlice<'_>],
+        pages: &PagedKvCache,
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        decode_meta: Option<&DecodeMeta>,
+    ) -> Result<Tensor> {
         // Pass `x` (pre-norm) directly into the attention block; it will
         // call the fused `RMSNorm + qmv_fast` kernel for Q/K/V projections
         // on the M=1 hot path and fall back to the chained ops otherwise.
-        let h = self.self_attn.forward_pre_norm(x, &self.ln1, seqs, pages)?;
+        let h = self.self_attn.forward_pre_norm(
+            x,
+            &self.ln1,
+            seqs,
+            pages,
+            #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+            decode_meta,
+        )?;
         let x = (x + h)?;
         // Same pattern for the MLP (gate/up projections).
         let h2 = self.mlp.forward_pre_norm(&x, &self.ln2)?;
@@ -1171,8 +1273,20 @@ impl PagedQwen3 {
 
         let mut h = self.embed_tokens.forward(step.input_ids)?; // [total, hidden]
 
+        // Build per-step decode metadata ONCE and reuse across all layers.
+        // For Qwen3-0.6B (28 layers) this skips ~140 redundant tiny dispatches
+        // (5 small `Tensor::from_vec` per layer) when in pure-decode regime.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        let decode_meta = DecodeMeta::try_build(step.seqs, pages.page_size(), &self.device)?;
+
         for layer in &self.layers {
-            h = layer.forward(&h, step.seqs, pages)?;
+            h = layer.forward(
+                &h,
+                step.seqs,
+                pages,
+                #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+                decode_meta.as_ref(),
+            )?;
         }
 
         let h = self.norm.forward(&h)?;
@@ -1200,8 +1314,17 @@ impl PagedQwen3 {
 
         let mut h = self.embed_tokens.forward(step.input_ids)?;
 
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        let decode_meta = DecodeMeta::try_build(step.seqs, pages.page_size(), &self.device)?;
+
         for layer in &self.layers {
-            h = layer.forward(&h, step.seqs, pages)?;
+            h = layer.forward(
+                &h,
+                step.seqs,
+                pages,
+                #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+                decode_meta.as_ref(),
+            )?;
         }
 
         let h = self.norm.forward(&h)?;

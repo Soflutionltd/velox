@@ -93,7 +93,7 @@ async def velox_request(
     """Returns (tokens_generated, total_seconds, ttft_seconds_or_None)."""
     url = f"{base}/v1/chat/completions"
     payload = {
-        "model": "Qwen3-0.6B",
+        "model": "Qwen3-0.6B-4bit",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "stream": measure_ttft,
