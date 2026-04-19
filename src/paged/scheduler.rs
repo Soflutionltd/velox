@@ -298,6 +298,7 @@ impl BatchScheduler {
     /// this step (so the caller can decide to sleep or loop).
     fn step(&self) -> Result<usize> {
         let step_start = Instant::now();
+        let _t_step = crate::paged::profiler::PhaseTimer::new("phase.step_total");
 
         // Snapshot the running set into a stable order. We hold the lock for
         // the whole step because Candle's sync forward call needs exclusive
@@ -372,7 +373,9 @@ impl BatchScheduler {
             input_ids: &input_tensor,
             seqs: &seq_slices,
         };
+        let _t_fwd = crate::paged::profiler::PhaseTimer::new("phase.forward");
         let logits = self.model.forward(&step, &self.pages)?;
+        drop(_t_fwd);
         // logits shape: [num_reqs, vocab]. One row per request, at the
         // position of its LAST new token.
 
@@ -392,7 +395,9 @@ impl BatchScheduler {
         // requests greedy, some stochastic) still benefit because the
         // greedy rows are batched and the stochastic ones keep the old
         // per-row sampling path (they need the full logits anyway).
+        let _t_sample = crate::paged::profiler::PhaseTimer::new("phase.sample_batch");
         let next_tokens = sample_batch(&logits, &seq_specs, &running)?;
+        drop(_t_sample);
 
         // Per-request: advance state, stream.
         let mut to_remove: Vec<RequestId> = Vec::new();

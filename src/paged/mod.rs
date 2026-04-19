@@ -33,6 +33,7 @@ pub mod spec;
 
 #[cfg(all(target_os = "macos", feature = "candle-metal"))]
 pub mod metal_kernels;
+pub mod profiler;
 
 pub mod mlx_kernels;
 
