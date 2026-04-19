@@ -711,9 +711,64 @@ impl PagedQwen3Attention {
         let total = x.dim(0)?;
         debug_assert_eq!(total, seqs.iter().map(|s| s.new_tokens).sum::<usize>());
 
-        // 2. Per-head RMSNorm on Q and K (Qwen3-only). For Llama /
-        //    Mistral / Gemma, q_norm/k_norm are None and we skip
-        //    straight to RoPE.
+        // ---- Fused fast paths -------------------------------------------
+        //
+        // We have two specialised Metal paths:
+        //   * forward_decode_fused : every seq has exactly 1 new token
+        //     (steady state under continuous batching).
+        //   * forward_prefill_fused : at least one seq has >1 new tokens,
+        //     i.e. we're admitting / chunked-prefilling. Both paths
+        //     collapse the per-seq attention loop (gather K, gather V,
+        //     Q·Kᵀ, softmax, ·V) into one Metal kernel dispatch per
+        //     layer.  When `q_norm`/`k_norm` are present (Qwen3 family),
+        //     the decode path also folds the per-head RMSNorm into the
+        //     RoPE kernel via `fused_rmsnorm_rope_decode`, saving 2
+        //     dispatches per layer.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        {
+            let metal_ok = matches!(x.device(), Device::Metal(_))
+                && self.head_dim <= 256
+                && self.head_dim % 32 == 0;
+            if metal_ok && !seqs.is_empty() {
+                let pure_decode = seqs.iter().all(|s| s.new_tokens == 1);
+                if pure_decode {
+                    let q_3d = q_all.reshape((total, self.num_heads, self.head_dim))?;
+                    let k_3d = k_all.reshape((total, self.num_kv_heads, self.head_dim))?;
+                    let v_3d = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
+                    return self.forward_decode_fused(
+                        &q_3d, &k_3d, &v_3d, seqs, pages, decode_meta,
+                    );
+                }
+                // Prefill path still applies q_norm/k_norm via the standard
+                // chained ops (we don't have a fused rmsnorm+rope kernel for
+                // prefill yet — variable-length per-token offsets).
+                let (q_all_n, k_all_n) = match (&self.q_norm, &self.k_norm) {
+                    (Some(qn), Some(kn)) => {
+                        let q = q_all
+                            .reshape((total, self.num_heads, self.head_dim))?
+                            .reshape((total * self.num_heads, self.head_dim))?;
+                        let k = k_all
+                            .reshape((total, self.num_kv_heads, self.head_dim))?
+                            .reshape((total * self.num_kv_heads, self.head_dim))?;
+                        let q = qn.forward(&q)?;
+                        let k = kn.forward(&k)?;
+                        let q = q.reshape((total, self.num_heads, self.head_dim))?;
+                        let k = k.reshape((total, self.num_kv_heads, self.head_dim))?;
+                        (q, k)
+                    }
+                    _ => {
+                        let q = q_all.reshape((total, self.num_heads, self.head_dim))?;
+                        let k = k_all.reshape((total, self.num_kv_heads, self.head_dim))?;
+                        (q, k)
+                    }
+                };
+                let v_all = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
+                return self.forward_prefill_fused(&q_all_n, &k_all_n, &v_all, seqs, pages);
+            }
+        }
+        // -----------------------------------------------------------------
+
+        // CPU / non-Metal slow path: apply per-head q_norm/k_norm here.
         let (q_all, k_all) = match (&self.q_norm, &self.k_norm) {
             (Some(qn), Some(kn)) => {
                 let q = q_all
@@ -735,33 +790,6 @@ impl PagedQwen3Attention {
             }
         };
         let v_all = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
-
-        // ---- Fused fast paths -------------------------------------------
-        //
-        // We have two specialised Metal paths:
-        //   * forward_decode_fused : every seq has exactly 1 new token
-        //     (steady state under continuous batching).
-        //   * forward_prefill_fused : at least one seq has >1 new tokens,
-        //     i.e. we're admitting / chunked-prefilling. Both paths
-        //     collapse the per-seq attention loop (gather K, gather V,
-        //     Q·Kᵀ, softmax, ·V) into one Metal kernel dispatch per
-        //     layer.
-        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
-        {
-            let metal_ok = matches!(x.device(), Device::Metal(_))
-                && self.head_dim <= 256
-                && self.head_dim % 32 == 0;
-            if metal_ok && !seqs.is_empty() {
-                let pure_decode = seqs.iter().all(|s| s.new_tokens == 1);
-                if pure_decode {
-                    return self.forward_decode_fused(
-                        &q_all, &k_all, &v_all, seqs, pages, decode_meta,
-                    );
-                }
-                return self.forward_prefill_fused(&q_all, &k_all, &v_all, seqs, pages);
-            }
-        }
-        // -----------------------------------------------------------------
 
         // 3. Per-request: apply RoPE at the right offset, write new K/V into
         //    the page pool, gather full K/V history, then SDPA.
@@ -877,8 +905,43 @@ impl PagedQwen3Attention {
             }
         };
 
-        batched_rope_decode(&q_packed, &self.rotary.cos, &self.rotary.sin, &meta.offsets_t)?;
-        batched_rope_decode(&k_packed, &self.rotary.cos, &self.rotary.sin, &meta.offsets_t)?;
+        // Fold per-head RMSNorm (Qwen3 q_norm/k_norm) into RoPE when present:
+        // saves 2 dispatches per layer.  For models without q_norm/k_norm
+        // (Llama / Mistral / Gemma) we keep the plain RoPE-only kernel.
+        match (&self.q_norm, &self.k_norm) {
+            (Some(qn), Some(kn)) => {
+                super::metal_kernels::fused_rmsnorm_rope_decode(
+                    &q_packed,
+                    qn.weight(),
+                    &self.rotary.cos,
+                    &self.rotary.sin,
+                    &meta.offsets_t,
+                    qn.eps() as f32,
+                )?;
+                super::metal_kernels::fused_rmsnorm_rope_decode(
+                    &k_packed,
+                    kn.weight(),
+                    &self.rotary.cos,
+                    &self.rotary.sin,
+                    &meta.offsets_t,
+                    kn.eps() as f32,
+                )?;
+            }
+            _ => {
+                batched_rope_decode(
+                    &q_packed,
+                    &self.rotary.cos,
+                    &self.rotary.sin,
+                    &meta.offsets_t,
+                )?;
+                batched_rope_decode(
+                    &k_packed,
+                    &self.rotary.cos,
+                    &self.rotary.sin,
+                    &meta.offsets_t,
+                )?;
+            }
+        }
 
         let k_pool = pages.layer_k_pool(self.layer_idx);
         let v_pool = pages.layer_v_pool(self.layer_idx);

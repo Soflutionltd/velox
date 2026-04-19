@@ -240,6 +240,86 @@ BATCHED_ROPE_DECODE(batched_rope_decode_f32,  float)
 BATCHED_ROPE_DECODE(batched_rope_decode_f16,  half)
 BATCHED_ROPE_DECODE(batched_rope_decode_bf16, bfloat)
 
+// ----- fused_rmsnorm_rope_decode --------------------------------------
+//
+// In-place per-head RMSNorm immediately followed by batched RoPE on a
+// packed `[N, H, D]` tensor.  Replaces the Qwen3-only sequence
+//   q_norm.forward(q) ; rope_decode(q)        // 2 dispatches
+// with a single Metal kernel.  For Qwen3-0.6B that's a 2-dispatch saving
+// per (Q, K) per layer = 56 dispatches per decode token across 28 layers.
+//
+// Layout assumptions:
+//   * X is contiguous `[N, H, D]`, in-place modified.
+//   * gamma is `[D]` — per-head RMSNorm weight (Qwen3 stores one set
+//     per head, so the *same* gamma is broadcast across all H heads).
+//   * eps and the RMSNorm convention match `candle_nn::RmsNorm`:
+//       y = x * rsqrt(mean(x^2) + eps) * gamma
+//   * RoPE convention matches `BATCHED_ROPE_DECODE` above (split-half).
+//
+// Each threadgroup handles one (n, h) tuple:
+//   * Threads cooperatively reduce sum-of-squares across D in shared mem.
+//   * Each thread then writes (D/2) RoPE pairs (rmsnorm * gamma applied
+//     just before the rotation).
+//
+// Grid: (1, H, N).  Threads per group: TG_SIZE_FUSED_RMSNORM_ROPE (64).
+// =====================================================================
+#define TG_FUSED_RMSNORM_ROPE 64u
+
+#define FUSED_RMSNORM_ROPE_DECODE(NAME, T)                                         \
+kernel void NAME(                                                                  \
+    device       T    *X            [[buffer(0)]],                                 \
+    device const T    *gamma        [[buffer(1)]],                                 \
+    device const T    *cos_tab      [[buffer(2)]],                                 \
+    device const T    *sin_tab      [[buffer(3)]],                                 \
+    device const uint *offsets      [[buffer(4)]],                                 \
+    constant uint     &h_dim        [[buffer(5)]],                                 \
+    constant uint     &half_d       [[buffer(6)]],                                 \
+    constant uint     &cos_stride   [[buffer(7)]],                                 \
+    constant float    &eps          [[buffer(8)]],                                 \
+    uint3 tgid                      [[threadgroup_position_in_grid]],              \
+    uint3 tid_in_tg_v               [[thread_position_in_threadgroup]],            \
+    uint3 tg_size_v                 [[threads_per_threadgroup]]                    \
+) {                                                                                \
+    uint h = tgid.y;                                                               \
+    uint n = tgid.z;                                                               \
+    uint tid_in_tg = tid_in_tg_v.x;                                                \
+    uint tg_size   = tg_size_v.x;                                                  \
+    uint d_full = 2u * half_d;                                                     \
+    uint base = (n * h_dim + h) * d_full;                                          \
+                                                                                   \
+    threadgroup float partial[TG_FUSED_RMSNORM_ROPE];                              \
+    float local_sum = 0.f;                                                         \
+    for (uint i = tid_in_tg; i < d_full; i += tg_size) {                           \
+        float v = (float)X[base + i];                                              \
+        local_sum += v * v;                                                        \
+    }                                                                              \
+    partial[tid_in_tg] = local_sum;                                                \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+    for (uint stride = tg_size >> 1u; stride > 0u; stride >>= 1u) {                \
+        if (tid_in_tg < stride) {                                                  \
+            partial[tid_in_tg] += partial[tid_in_tg + stride];                     \
+        }                                                                          \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+    }                                                                              \
+    float inv_rms = rsqrt(partial[0] / (float)d_full + eps);                       \
+                                                                                   \
+    uint off = offsets[n];                                                         \
+    for (uint d_pair = tid_in_tg; d_pair < half_d; d_pair += tg_size) {            \
+        uint i1 = base + d_pair;                                                   \
+        uint i2 = base + d_pair + half_d;                                          \
+        float x1 = (float)X[i1] * inv_rms * (float)gamma[d_pair];                  \
+        float x2 = (float)X[i2] * inv_rms * (float)gamma[d_pair + half_d];         \
+        float c  = (float)cos_tab[off * cos_stride + d_pair];                      \
+        float s  = (float)sin_tab[off * cos_stride + d_pair];                      \
+        X[i1] = (T)(x1 * c - x2 * s);                                              \
+        X[i2] = (T)(x1 * s + x2 * c);                                              \
+    }                                                                              \
+}
+
+FUSED_RMSNORM_ROPE_DECODE(fused_rmsnorm_rope_decode_f32,  float)
+FUSED_RMSNORM_ROPE_DECODE(fused_rmsnorm_rope_decode_f16,  half)
+FUSED_RMSNORM_ROPE_DECODE(fused_rmsnorm_rope_decode_bf16, bfloat)
+
 // ----- batched_scatter -------------------------------------------------
 //
 // Scatter N (H, D)-shaped values into the layer KV pool [P, H, S, D] at
@@ -1906,6 +1986,168 @@ pub fn batched_rope_decode(
     _offsets: &Tensor,
 ) -> AnyResult<()> {
     bail!("batched_rope_decode is only available on macOS with candle-metal")
+}
+
+// =====================================================================
+//   fused_rmsnorm_rope_decode (in-place)
+// =====================================================================
+
+fn fused_rmsnorm_rope_decode_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "fused_rmsnorm_rope_decode_f32",
+        DType::F16 => "fused_rmsnorm_rope_decode_f16",
+        DType::BF16 => "fused_rmsnorm_rope_decode_bf16",
+        other => bail!("fused_rmsnorm_rope_decode: unsupported dtype {other:?}"),
+    })
+}
+
+/// Threadgroup width for `fused_rmsnorm_rope_decode` (must match the
+/// `TG_FUSED_RMSNORM_ROPE` constant in the MSL source).
+const TG_FUSED_RMSNORM_ROPE: usize = 64;
+
+/// Apply per-head RMSNorm (`y = x * rsqrt(mean(x²) + eps) * gamma`)
+/// followed by RoPE in-place on `x` of shape `[N, H, D]`.
+///
+/// `gamma` is `[D]` and is broadcast across all H heads (Qwen3 stores a
+/// single per-head weight set).  `cos` / `sin` are `[Lmax, D/2]` with
+/// matching dtype; `offsets[N]` are u32 absolute positions.
+///
+/// Replaces the canonical decode-time pair
+///   `q_norm.forward(q) ; batched_rope_decode(q, ...)`
+/// with a single Metal dispatch (saves one dispatch per (Q, K) per layer).
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+pub fn fused_rmsnorm_rope_decode(
+    x: &Tensor,
+    gamma: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    offsets: &Tensor,
+    eps: f32,
+) -> AnyResult<()> {
+    let device = x.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("fused_rmsnorm_rope_decode requires Metal device"),
+    };
+    let (n, h, d) = x.dims3()?;
+    let (gamma_d,) = gamma.dims1().map(|x| (x,))?;
+    if gamma_d != d {
+        bail!(
+            "fused_rmsnorm_rope_decode: gamma D={gamma_d} mismatches X D={d}"
+        );
+    }
+    let (_lmax, half_d) = cos.dims2()?;
+    let (_lmax2, half_d2) = sin.dims2()?;
+    if half_d != half_d2 || half_d * 2 != d {
+        bail!(
+            "fused_rmsnorm_rope_decode: cos/sin shape [Lmax, {half_d}] mismatches D={d}"
+        );
+    }
+    let (n_off,) = offsets.dims1().map(|x| (x,))?;
+    if n_off != n {
+        bail!("fused_rmsnorm_rope_decode: offsets N={n_off} mismatches X N={n}");
+    }
+    let dtype = x.dtype();
+    if gamma.dtype() != dtype || cos.dtype() != dtype || sin.dtype() != dtype {
+        bail!("fused_rmsnorm_rope_decode: gamma/cos/sin dtype must match X");
+    }
+    if offsets.dtype() != DType::U32 {
+        bail!("fused_rmsnorm_rope_decode: offsets must be U32");
+    }
+    for (label, t) in [
+        ("x", x),
+        ("gamma", gamma),
+        ("cos", cos),
+        ("sin", sin),
+        ("offsets", offsets),
+    ] {
+        if !t.is_contiguous() {
+            bail!("fused_rmsnorm_rope_decode: {label} must be contiguous");
+        }
+    }
+
+    let fn_name = fused_rmsnorm_rope_decode_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let elem_bytes = dtype.size_in_bytes();
+
+    let h_dim_u = h as u32;
+    let half_d_u = half_d as u32;
+    let cos_stride_u = half_d as u32;
+
+    {
+        let (x_st, x_l) = x.storage_and_layout();
+        let x_st = match &*x_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_rmsnorm_rope_decode: X not metal"),
+        };
+        let (g_st, g_l) = gamma.storage_and_layout();
+        let g_st = match &*g_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_rmsnorm_rope_decode: gamma not metal"),
+        };
+        let (c_st, c_l) = cos.storage_and_layout();
+        let c_st = match &*c_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_rmsnorm_rope_decode: cos not metal"),
+        };
+        let (s_st, s_l) = sin.storage_and_layout();
+        let s_st = match &*s_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_rmsnorm_rope_decode: sin not metal"),
+        };
+        let (o_st, o_l) = offsets.storage_and_layout();
+        let o_st = match &*o_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("fused_rmsnorm_rope_decode: offsets not metal"),
+        };
+
+        let x_off = x_l.start_offset() * elem_bytes;
+        let g_off = g_l.start_offset() * elem_bytes;
+        let c_off = c_l.start_offset() * elem_bytes;
+        let s_off = s_l.start_offset() * elem_bytes;
+        let o_off = o_l.start_offset() * 4;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("fused_rmsnorm_rope_decode encoder: {e}"))?;
+        encoder.set_label("velox.paged.fused_rmsnorm_rope_decode");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(x_st.buffer()), x_off);
+        encoder.set_buffer(1, Some(g_st.buffer()), g_off);
+        encoder.set_buffer(2, Some(c_st.buffer()), c_off);
+        encoder.set_buffer(3, Some(s_st.buffer()), s_off);
+        encoder.set_buffer(4, Some(o_st.buffer()), o_off);
+        encoder.set_bytes(5, &h_dim_u);
+        encoder.set_bytes(6, &half_d_u);
+        encoder.set_bytes(7, &cos_stride_u);
+        encoder.set_bytes(8, &eps);
+
+        let tg_count = MTLSize {
+            width: 1,
+            height: h,
+            depth: n,
+        };
+        let tg = MTLSize {
+            width: TG_FUSED_RMSNORM_ROPE,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(tg_count, tg);
+        drop(encoder);
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+pub fn fused_rmsnorm_rope_decode(
+    _x: &Tensor,
+    _gamma: &Tensor,
+    _cos: &Tensor,
+    _sin: &Tensor,
+    _offsets: &Tensor,
+    _eps: f32,
+) -> AnyResult<()> {
+    bail!("fused_rmsnorm_rope_decode is only available on macOS with candle-metal")
 }
 
 // =====================================================================
