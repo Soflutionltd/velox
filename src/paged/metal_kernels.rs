@@ -1755,8 +1755,8 @@ pub fn paged_decode_attention(
         }
     }
 
-    // Allocate output
-    let out = Tensor::zeros((n, h_q, head_dim), dtype, &device)?;
+    // SAFETY: kernel writes every (n, h_q, head_dim) output cell; no read of uninit.
+    let out = unsafe { Tensor::empty((n, h_q, head_dim), dtype, &device)? };
 
     let fn_name = decode_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
@@ -2370,7 +2370,8 @@ pub fn paged_prefill_attention(
         bail!("prefill: index tensors must be U32");
     }
 
-    let out = Tensor::zeros((total_q, h_q, head_dim), dtype, &device)?;
+    // SAFETY: kernel writes every output cell.
+    let out = unsafe { Tensor::empty((total_q, h_q, head_dim), dtype, &device)? };
     let fn_name = prefill_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
     let elem_bytes = dtype.size_in_bytes();
@@ -2639,7 +2640,8 @@ pub fn qmv_fast_mlx_g64(
     }
 
     let dtype = x.dtype();
-    let out = Tensor::zeros((m, n), dtype, &device)?;
+    // SAFETY: kernel writes every output row.
+    let out = unsafe { Tensor::empty((m, n), dtype, &device)? };
     let fn_name = qmv_fast_mlx_g64_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
     let elem_bytes = dtype.size_in_bytes();
@@ -2782,7 +2784,8 @@ pub fn fused_rmsnorm_qmv_fast_g64(
     }
 
     let dtype = x.dtype();
-    let out = Tensor::zeros((m, n), dtype, &device)?;
+    // SAFETY: kernel writes every output row.
+    let out = unsafe { Tensor::empty((m, n), dtype, &device)? };
     let fn_name = fused_rmsnorm_qmv_fast_g64_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
     let elem_bytes = dtype.size_in_bytes();
@@ -2954,9 +2957,13 @@ pub fn fused_rmsnorm_qkv_fast_g64(
     }
 
     let dtype = x.dtype();
-    let out_q = Tensor::zeros((m, n_q), dtype, &device)?;
-    let out_k = Tensor::zeros((m, n_k), dtype, &device)?;
-    let out_v = Tensor::zeros((m, n_v), dtype, &device)?;
+    // SAFETY: each output tensor is fully written by the kernel below
+    // (one `simd_sum` per output row, one row per simdgroup); no read of
+    // uninit memory. Skipping the `zeros_impl` blit fill saves 3 dispatches
+    // per call (84/token over a 28-layer Qwen3-0.6B forward).
+    let out_q = unsafe { Tensor::empty((m, n_q), dtype, &device)? };
+    let out_k = unsafe { Tensor::empty((m, n_k), dtype, &device)? };
+    let out_v = unsafe { Tensor::empty((m, n_v), dtype, &device)? };
     let fn_name = fused_rmsnorm_qkv_fast_g64_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
     let elem_bytes = dtype.size_in_bytes();
@@ -3171,8 +3178,10 @@ pub fn fused_rmsnorm_gate_up_fast_g64(
     }
 
     let dtype = x.dtype();
-    let out_gate = Tensor::zeros((m, n_gate), dtype, &device)?;
-    let out_up = Tensor::zeros((m, n_up), dtype, &device)?;
+    // SAFETY: outputs fully written by the kernel; no read of uninit.
+    // Saves 2 blit fills per MLP layer (56/token over a 28-layer Qwen3-0.6B).
+    let out_gate = unsafe { Tensor::empty((m, n_gate), dtype, &device)? };
+    let out_up = unsafe { Tensor::empty((m, n_up), dtype, &device)? };
     // Reuse the 3-way QKV kernel binary (same MSL).
     let fn_name = fused_rmsnorm_qkv_fast_g64_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
@@ -3327,7 +3336,8 @@ pub fn fused_swiglu(a: &Tensor, b: &Tensor) -> AnyResult<Tensor> {
     let n: usize = a.elem_count();
     let dtype = a.dtype();
     let elem_bytes = dtype.size_in_bytes();
-    let out = Tensor::zeros(a.shape(), dtype, &device)?;
+    // SAFETY: kernel writes every element (1 thread per output index).
+    let out = unsafe { Tensor::empty(a.shape(), dtype, &device)? };
     let fn_name = fused_swiglu_kernel_name(dtype)?;
     let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
     let n_u = n as u32;
@@ -3466,7 +3476,11 @@ pub fn qmm_4bit(
         }
     }
 
-    let out = Tensor::zeros((m, n), dtype, &device)?;
+    // SAFETY: every (m, n) cell is written by either the v2 GEMM tile loop
+    // or the naive 1-thread-per-cell kernel; no read of uninit. Saves
+    // 1 blit fill per qmm_4bit call (o_proj + down_proj per layer + lm_head
+    // = 57/token over a 28-layer Qwen3-0.6B forward).
+    let out = unsafe { Tensor::empty((m, n), dtype, &device)? };
     // Dispatch policy:
     //   * v2    — multi-SIMD-per-TG GEMM with shared X tile. Beats naive
     //             at M ≥ QMM_V2_M_MIN by amortizing X-reads across BN=64
