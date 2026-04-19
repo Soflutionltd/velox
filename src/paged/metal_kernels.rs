@@ -721,6 +721,100 @@ QMM_4BIT(qmm_4bit_f16,  half)
 QMM_4BIT(qmm_4bit_bf16, bfloat)
 
 // =====================================================================
+//   qmm_4bit_simdcoop — Sprint 2
+// =====================================================================
+// Same math/format as qmm_4bit, but each output cell (m, n) is computed
+// by a full 32-thread SIMD group cooperating on the K dimension. The
+// reduction across threads uses `simd_sum()` (1 hw instruction, no
+// barrier).
+//
+// Why this is much faster than the naive 1-thread-per-cell kernel:
+//   1. Coalesced W reads. Adjacent threads in a SIMD now read adjacent
+//      `qweight[n * k_packed + kp..kp+1]` u32 values → 32×4=128 bytes
+//      coalesced → matches the GPU memory bus width. The naive kernel
+//      had each thread read a different N row → strided access pattern,
+//      cache thrashing → 17 GB/s effective (4% of peak) measured for
+//      down_proj.
+//   2. K-dim split. Each thread does K/32 multiplies instead of K. The
+//      32-way reduction is then a single simd_sum.
+//
+// Constraint: k_packed (= K/8) must be divisible by 32, i.e. K % 256 == 0.
+// Holds for every projection in Qwen3 / Llama / Mistral / Phi / Gemma
+// (hidden_size and intermediate_size are always multiples of 256).
+//
+// Grid           : (M, N)        threadgroups
+// Threads / TG   : 32            (= 1 SIMD group)
+//
+// Falls back to the naive kernel from `qmm_4bit_dispatch_pick_kernel`
+// when K % 256 != 0.
+#define QMM_4BIT_SIMDCOOP(NAME, T)                                             \
+kernel void NAME(                                                              \
+    device const T    *X              [[buffer(0)]],                           \
+    device const uint *qweight        [[buffer(1)]],                           \
+    device const T    *scales         [[buffer(2)]],                           \
+    device const T    *biases         [[buffer(3)]],                           \
+    device const T    *bias_vec       [[buffer(4)]],                           \
+    device       T    *Y              [[buffer(5)]],                           \
+    constant uint &m_dim              [[buffer(6)]],                           \
+    constant uint &n_dim              [[buffer(7)]],                           \
+    constant uint &k_dim              [[buffer(8)]],                           \
+    constant uint &group_size         [[buffer(9)]],                           \
+    constant uint &has_bias           [[buffer(10)]],                          \
+    uint3 tg_id                       [[threadgroup_position_in_grid]],        \
+    uint  simd_lid                    [[thread_index_in_simdgroup]]            \
+) {                                                                            \
+    uint m = tg_id.x;                                                          \
+    uint n = tg_id.y;                                                          \
+    if (m >= m_dim || n >= n_dim) { return; }                                  \
+                                                                               \
+    uint k_packed          = k_dim / 8u;                                       \
+    uint k_groups          = k_dim / group_size;                               \
+    uint groups_per_packed = group_size / 8u;                                  \
+    uint pkgs_per_thread   = k_packed / 32u;       /* k_packed % 32 == 0    */ \
+    uint pkg_start         = simd_lid * pkgs_per_thread;                       \
+    uint pkg_end           = pkg_start + pkgs_per_thread;                      \
+                                                                               \
+    float acc = 0.0;                                                           \
+    for (uint kp = pkg_start; kp < pkg_end; kp++) {                            \
+        uint pkg = qweight[n * k_packed + kp];                                 \
+        uint kg  = kp / groups_per_packed;                                     \
+        float scale = (float)scales[n * k_groups + kg];                        \
+        float bias  = (float)biases[n * k_groups + kg];                        \
+        uint k0 = kp * 8u;                                                     \
+                                                                               \
+        float w0 = (float)((pkg      ) & 0xFu) * scale + bias;                 \
+        float w1 = (float)((pkg >>  4) & 0xFu) * scale + bias;                 \
+        float w2 = (float)((pkg >>  8) & 0xFu) * scale + bias;                 \
+        float w3 = (float)((pkg >> 12) & 0xFu) * scale + bias;                 \
+        float w4 = (float)((pkg >> 16) & 0xFu) * scale + bias;                 \
+        float w5 = (float)((pkg >> 20) & 0xFu) * scale + bias;                 \
+        float w6 = (float)((pkg >> 24) & 0xFu) * scale + bias;                 \
+        float w7 = (float)((pkg >> 28) & 0xFu) * scale + bias;                 \
+                                                                               \
+        float x0 = (float)X[m * k_dim + k0     ];                              \
+        float x1 = (float)X[m * k_dim + k0 + 1u];                              \
+        float x2 = (float)X[m * k_dim + k0 + 2u];                              \
+        float x3 = (float)X[m * k_dim + k0 + 3u];                              \
+        float x4 = (float)X[m * k_dim + k0 + 4u];                              \
+        float x5 = (float)X[m * k_dim + k0 + 5u];                              \
+        float x6 = (float)X[m * k_dim + k0 + 6u];                              \
+        float x7 = (float)X[m * k_dim + k0 + 7u];                              \
+                                                                               \
+        acc += x0*w0 + x1*w1 + x2*w2 + x3*w3                                   \
+             + x4*w4 + x5*w5 + x6*w6 + x7*w7;                                  \
+    }                                                                          \
+    float total = simd_sum(acc);                                               \
+    if (simd_lid == 0u) {                                                      \
+        if (has_bias != 0u) { total += (float)bias_vec[n]; }                   \
+        Y[m * n_dim + n] = (T)total;                                           \
+    }                                                                          \
+}
+
+QMM_4BIT_SIMDCOOP(qmm_4bit_simdcoop_f32,  float)
+QMM_4BIT_SIMDCOOP(qmm_4bit_simdcoop_f16,  half)
+QMM_4BIT_SIMDCOOP(qmm_4bit_simdcoop_bf16, bfloat)
+
+// =====================================================================
 //   qmm_4bit_tiled  —  batched-friendly variant of qmm_4bit
 // =====================================================================
 //
@@ -3671,6 +3765,15 @@ pub fn paged_prefill_attention(
 //   qmm_4bit  —  Rust wrapper + CPU reference
 // =====================================================================
 
+fn qmm_4bit_simdcoop_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "qmm_4bit_simdcoop_f32",
+        DType::F16 => "qmm_4bit_simdcoop_f16",
+        DType::BF16 => "qmm_4bit_simdcoop_bf16",
+        other => bail!("qmm_4bit_simdcoop: unsupported dtype {other:?}"),
+    })
+}
+
 fn qmm_4bit_kernel_name(dtype: DType) -> AnyResult<&'static str> {
     Ok(match dtype {
         DType::F32 => "qmm_4bit_f32",
@@ -5048,8 +5151,25 @@ pub fn qmm_4bit(
         && n >= 2048
         && k % QMM_V2_BK == 0
         && QMM_V2_BK % group_size == 0;
+
+    // Sprint 2 — simdcoop kernel for the M=1 (decode) hot path. 1 SIMD
+    // group cooperates on each output cell; consecutive threads read
+    // consecutive packed weights → coalesced 128-byte loads, ~10× the
+    // bandwidth of the naive 1-thread-per-cell layout. Constraint:
+    // k_packed (= K/8) must be divisible by 32, i.e. K % 256 == 0.
+    // Holds for every projection in mainstream LLMs. Override with
+    // `VELOX_QMM_SIMDCOOP=0` for ablation.
+    let simdcoop_enabled =
+        std::env::var("VELOX_QMM_SIMDCOOP").map(|v| v != "0").unwrap_or(true);
+    let simdcoop_eligible = simdcoop_enabled
+        && !v2_eligible
+        && k % 256 == 0
+        && (k / 8) % 32 == 0;
+
     let fn_name = if v2_eligible {
         qmm_4bit_v2_kernel_name(dtype)?
+    } else if simdcoop_eligible {
+        qmm_4bit_simdcoop_kernel_name(dtype)?
     } else {
         qmm_4bit_kernel_name(dtype)?
     };
@@ -5139,6 +5259,11 @@ pub fn qmm_4bit(
                 height: 1,
                 depth: 1,
             };
+            encoder.dispatch_thread_groups(tg_count, threads_per_tg);
+        } else if simdcoop_eligible {
+            // simdcoop: one TG per (m, n) output cell, 32 threads = 1 SIMD.
+            let tg_count = MTLSize { width: m, height: n, depth: 1 };
+            let threads_per_tg = MTLSize { width: 32, height: 1, depth: 1 };
             encoder.dispatch_thread_groups(tg_count, threads_per_tg);
         } else if use_tg {
             // TG-tiled: one threadgroup per (TM × TN) output tile,
