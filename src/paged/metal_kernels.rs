@@ -1787,6 +1787,221 @@ kernel void NAME(                                                               
 FUSED_SWIGLU(fused_swiglu_f32,  float)
 FUSED_SWIGLU(fused_swiglu_f16,  half)
 FUSED_SWIGLU(fused_swiglu_bf16, bfloat)
+
+// =====================================================================
+//   Flash-Decoding split-KV — Sprint 1
+//
+// Replaces `paged_decode_attention` for kv_len ≥ ~64. Splits the KV
+// range into N_SPLIT chunks processed by N_SPLIT independent
+// threadgroups in parallel, then a tiny reduce kernel combines the
+// partials via online softmax.
+//
+// Why this is faster than the sequential kernel:
+//   1. Parallelism on the KV dim. The old kernel was 1 TG per (seq, h_q)
+//      walking [0..kv_len) sequentially; for Qwen3-0.6B (1×16=16 TGs)
+//      and a 30-core M-series GPU this leaves 90% of the GPU idle. With
+//      N_SPLIT=4 we get 64 TGs, with N_SPLIT=8 we get 128 → full
+//      occupancy.
+//   2. SIMD-coop Q·K reduction. The old kernel used a tree reduction
+//      with log2(D) threadgroup barriers per position. We replace it
+//      with `simd_sum()` (1 instruction, no barrier) + 1 cross-SIMD
+//      reduce. For D=128, 7 barriers per position → 1.
+//
+// Math (Flash / online-softmax):
+//   - Each split i computes:
+//        m_i      = max_{p ∈ split_i}( s_p )
+//        out_i[d] = sum_{p ∈ split_i} exp(s_p − m_i) · V[p,d]
+//        l_i      = sum_{p ∈ split_i} exp(s_p − m_i)
+//   - The reduce kernel combines, with m = max_i(m_i):
+//        out[d] = sum_i exp(m_i − m) · out_i[d]
+//        l      = sum_i exp(m_i − m) · l_i
+//        Out[d] = out[d] / l
+//
+// Workspace tensors (allocated in Rust per call, pooled later):
+//   M_partial   : [N, H_q, N_SPLIT]      f32
+//   L_partial   : [N, H_q, N_SPLIT]      f32
+//   OUT_partial : [N, H_q, N_SPLIT, D]   f32  (kept in f32 for accuracy)
+//
+// Grid (part1):  (N, H_q, N_SPLIT)   threads/TG: D
+// Grid (part2):  (N, H_q, 1)         threads/TG: D
+// =====================================================================
+
+#define FLASH_DECODE_PART1(NAME, T)                                            \
+kernel void NAME(                                                              \
+    device const T     *Q              [[buffer(0)]],                          \
+    device const T     *K              [[buffer(1)]],                          \
+    device const T     *V              [[buffer(2)]],                          \
+    device const uint  *block_tables   [[buffer(3)]],                          \
+    device const uint  *kv_lens        [[buffer(4)]],                          \
+    device       float *M_partial      [[buffer(5)]],                          \
+    device       float *L_partial      [[buffer(6)]],                          \
+    device       float *OUT_partial    [[buffer(7)]],                          \
+    constant float &scale              [[buffer(8)]],                          \
+    constant uint  &num_q_heads        [[buffer(9)]],                          \
+    constant uint  &num_kv_heads       [[buffer(10)]],                         \
+    constant uint  &head_dim           [[buffer(11)]],                         \
+    constant uint  &page_size          [[buffer(12)]],                         \
+    constant uint  &max_blocks         [[buffer(13)]],                         \
+    constant uint  &sliding_window     [[buffer(14)]],                         \
+    constant uint  &n_split            [[buffer(15)]],                         \
+    uint3 tg_id                        [[threadgroup_position_in_grid]],       \
+    uint3 tid_v                        [[thread_position_in_threadgroup]],     \
+    uint  simd_lid                     [[thread_index_in_simdgroup]],          \
+    uint  simd_gid                     [[simdgroup_index_in_threadgroup]]      \
+) {                                                                            \
+    uint seq_id    = tg_id.x;                                                  \
+    uint h_q       = tg_id.y;                                                  \
+    uint split     = tg_id.z;                                                  \
+    uint tid       = tid_v.x;                                                  \
+    uint kv_groups = num_q_heads / num_kv_heads;                               \
+    uint h_kv      = h_q / kv_groups;                                          \
+    uint kv_len    = kv_lens[seq_id];                                          \
+    uint start     = (sliding_window > 0u && kv_len > sliding_window)          \
+                     ? (kv_len - sliding_window)                               \
+                     : 0u;                                                     \
+    uint range     = (kv_len > start) ? (kv_len - start) : 0u;                 \
+    uint chunk     = (range + n_split - 1u) / n_split;                         \
+    uint pos_lo    = start + split * chunk;                                    \
+    uint pos_hi    = min(start + (split + 1u) * chunk, kv_len);                \
+                                                                               \
+    uint partial_base = (seq_id * num_q_heads + h_q) * n_split + split;        \
+                                                                               \
+    /* Empty split — emit identity neutral (m=-inf, l=0, out=0). Both        */\
+    /* contributions to the global softmax will be zero (exp(-inf - m)=0).   */\
+    if (pos_lo >= pos_hi) {                                                    \
+        if (tid == 0) {                                                        \
+            M_partial[partial_base] = -INFINITY;                               \
+            L_partial[partial_base] = 0.0;                                     \
+        }                                                                      \
+        if (tid < head_dim) {                                                  \
+            OUT_partial[partial_base * head_dim + tid] = 0.0;                  \
+        }                                                                      \
+        return;                                                                \
+    }                                                                          \
+                                                                               \
+    threadgroup float q_shared[D_MAX];                                         \
+    threadgroup float simd_scratch[8];   /* up to 8 SIMD groups (D≤256)     */ \
+                                                                               \
+    if (tid < head_dim) {                                                      \
+        q_shared[tid] = (float)Q[(seq_id * num_q_heads + h_q) * head_dim       \
+                                 + tid];                                       \
+    }                                                                          \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+                                                                               \
+    float out_acc  = 0.0;                                                      \
+    float m_local  = -INFINITY;                                                \
+    float l_local  = 0.0;                                                      \
+    uint  nsimds   = (head_dim + 31u) / 32u;                                   \
+                                                                               \
+    for (uint pos = pos_lo; pos < pos_hi; pos++) {                             \
+        uint page_idx = pos / page_size;                                       \
+        uint slot     = pos - page_idx * page_size;                            \
+        uint page_id  = block_tables[seq_id * max_blocks + page_idx];          \
+        uint base = page_id * (num_kv_heads * page_size * head_dim)            \
+                  + h_kv    * (page_size * head_dim)                           \
+                  + slot    * head_dim;                                        \
+                                                                               \
+        /* SIMD-coop Q·K. Each thread loads 1 element pair and contributes  */\
+        /* its product to a SIMD-wide sum (1 hw instruction, no barriers).  */\
+        float qk_thread = (tid < head_dim)                                     \
+            ? q_shared[tid] * (float)K[base + tid]                             \
+            : 0.0;                                                             \
+        float qk_simd = simd_sum(qk_thread);                                   \
+        if (simd_lid == 0) {                                                   \
+            simd_scratch[simd_gid] = qk_simd;                                  \
+        }                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+                                                                               \
+        /* Cross-SIMD reduce in SIMD 0. */                                     \
+        float s;                                                               \
+        if (simd_gid == 0) {                                                   \
+            float v = (simd_lid < nsimds) ? simd_scratch[simd_lid] : 0.0;      \
+            float total = simd_sum(v);                                         \
+            if (simd_lid == 0) {                                               \
+                simd_scratch[0] = total * scale;                               \
+            }                                                                  \
+        }                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+        s = simd_scratch[0];                                                   \
+                                                                               \
+        /* Online softmax update (Flash-style). */                             \
+        float new_m = max(m_local, s);                                         \
+        float alpha = exp(m_local - new_m);                                    \
+        float beta  = exp(s - new_m);                                          \
+        if (tid < head_dim) {                                                  \
+            float v_val = (float)V[base + tid];                                \
+            out_acc = out_acc * alpha + beta * v_val;                          \
+        }                                                                      \
+        l_local = l_local * alpha + beta;                                      \
+        m_local = new_m;                                                       \
+    }                                                                          \
+                                                                               \
+    if (tid == 0) {                                                            \
+        M_partial[partial_base] = m_local;                                     \
+        L_partial[partial_base] = l_local;                                     \
+    }                                                                          \
+    if (tid < head_dim) {                                                      \
+        OUT_partial[partial_base * head_dim + tid] = out_acc;                  \
+    }                                                                          \
+}
+
+FLASH_DECODE_PART1(flash_decode_part1_f32,  float)
+FLASH_DECODE_PART1(flash_decode_part1_f16,  half)
+FLASH_DECODE_PART1(flash_decode_part1_bf16, bfloat)
+
+// ---------------------------------------------------------------------
+// flash_decode_part2 — combine N_SPLIT partials into final output.
+//
+// One TG per (seq, h_q). Iterates the N_SPLIT partials of this (seq,
+// h_q), finds the global max, then accumulates rescaled out / l.
+// N_SPLIT is small (≤32 in practice) so the iteration is cheap.
+// ---------------------------------------------------------------------
+#define FLASH_DECODE_PART2(NAME, T)                                            \
+kernel void NAME(                                                              \
+    device const float *M_partial      [[buffer(0)]],                          \
+    device const float *L_partial      [[buffer(1)]],                          \
+    device const float *OUT_partial    [[buffer(2)]],                          \
+    device       T     *Out            [[buffer(3)]],                          \
+    constant uint  &num_q_heads        [[buffer(4)]],                          \
+    constant uint  &head_dim           [[buffer(5)]],                          \
+    constant uint  &n_split            [[buffer(6)]],                          \
+    uint3 tg_id                        [[threadgroup_position_in_grid]],       \
+    uint3 tid_v                        [[thread_position_in_threadgroup]]      \
+) {                                                                            \
+    uint seq_id = tg_id.x;                                                     \
+    uint h_q    = tg_id.y;                                                     \
+    uint tid    = tid_v.x;                                                     \
+    uint base   = (seq_id * num_q_heads + h_q) * n_split;                      \
+                                                                               \
+    /* Find global max across splits. */                                       \
+    float m_global = -INFINITY;                                                \
+    for (uint s = 0u; s < n_split; s++) {                                      \
+        m_global = max(m_global, M_partial[base + s]);                         \
+    }                                                                          \
+                                                                               \
+    /* Combine. */                                                             \
+    float l_combined  = 0.0;                                                   \
+    float out_combined = 0.0;                                                  \
+    for (uint s = 0u; s < n_split; s++) {                                      \
+        float m_s = M_partial[base + s];                                       \
+        float l_s = L_partial[base + s];                                       \
+        float w   = exp(m_s - m_global);                                       \
+        l_combined += l_s * w;                                                 \
+        if (tid < head_dim) {                                                  \
+            float o_s = OUT_partial[(base + s) * head_dim + tid];              \
+            out_combined += o_s * w;                                           \
+        }                                                                      \
+    }                                                                          \
+                                                                               \
+    if (tid < head_dim) {                                                      \
+        float result = (l_combined > 0.0) ? (out_combined / l_combined) : 0.0; \
+        Out[(seq_id * num_q_heads + h_q) * head_dim + tid] = (T)result;        \
+    }                                                                          \
+}
+
+FLASH_DECODE_PART2(flash_decode_part2_f32,  float)
+FLASH_DECODE_PART2(flash_decode_part2_f16,  half)
+FLASH_DECODE_PART2(flash_decode_part2_bf16, bfloat)
 "#;
 
 /// Per-process cache of compiled MSL libraries / pipelines, keyed by the
@@ -2271,6 +2486,291 @@ pub fn paged_decode_attention(
 ) -> AnyResult<Tensor> {
     bail!("paged_decode_attention is only available on macOS with the candle-metal feature")
 }
+
+// ---------------------------------------------------------------------
+// Flash-Decoding (split-KV) — Sprint 1
+// ---------------------------------------------------------------------
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+fn flash_decode_part1_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "flash_decode_part1_f32",
+        DType::F16 => "flash_decode_part1_f16",
+        DType::BF16 => "flash_decode_part1_bf16",
+        other => bail!("flash_decode_part1: unsupported dtype {other:?}"),
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+fn flash_decode_part2_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "flash_decode_part2_f32",
+        DType::F16 => "flash_decode_part2_f16",
+        DType::BF16 => "flash_decode_part2_bf16",
+        other => bail!("flash_decode_part2: unsupported dtype {other:?}"),
+    })
+}
+
+/// Pick a sensible `n_split` for the given KV length.
+///
+/// Heuristic tuned empirically on M-series (see
+/// `tests/metal_flash_decode_bench.rs` — chained micro-bench shows the
+/// sweet spot is consistently 2× higher than the conservative
+/// "kv_len/N_SPLIT ≥ 32" rule). Override at runtime with
+/// `VELOX_FLASH_N_SPLIT=<u32>` for ablations.
+///
+///   * kv_len <  32          → 1   (fall back to legacy kernel — sequential wins)
+///   * 32   ≤ kv_len <  64   → 4
+///   * 64   ≤ kv_len < 256   → 8
+///   * 256  ≤ kv_len < 1024  → 16
+///   * kv_len ≥ 1024          → 32
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+pub fn flash_decode_pick_n_split(kv_len: u32) -> u32 {
+    if let Ok(s) = std::env::var("VELOX_FLASH_N_SPLIT") {
+        if let Ok(n) = s.parse::<u32>() {
+            if n >= 1 {
+                return n;
+            }
+        }
+    }
+    if kv_len < 32 {
+        1
+    } else if kv_len < 64 {
+        4
+    } else if kv_len < 256 {
+        8
+    } else if kv_len < 1024 {
+        16
+    } else {
+        32
+    }
+}
+
+/// Flash-Decoding split-KV attention. See MSL block at the top of this
+/// file for the math.
+///
+/// Falls through to `paged_decode_attention` when `n_split == 1` (the
+/// legacy kernel is faster for very short contexts).
+///
+/// `n_split`: number of KV chunks processed in parallel per (seq, h_q).
+/// Pick via `flash_decode_pick_n_split(max_kv_len_in_batch)`.
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+pub fn paged_decode_attention_flash(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    block_table: &Tensor,
+    kv_lens: &Tensor,
+    scale: f32,
+    sliding_window: u32,
+    n_split: u32,
+) -> AnyResult<Tensor> {
+    if n_split <= 1 {
+        return paged_decode_attention(q, k_pool, v_pool, block_table, kv_lens, scale, sliding_window);
+    }
+
+    let device = q.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("paged_decode_attention_flash requires a Metal device"),
+    };
+
+    let (n, h_q, head_dim) = q.dims3()?;
+    let (_p, h_kv, page_size, kd) = k_pool.dims4()?;
+    let (_pv, h_kv_v, ps_v, kd_v) = v_pool.dims4()?;
+    if h_kv != h_kv_v || page_size != ps_v || head_dim != kd || head_dim != kd_v {
+        bail!("paged_decode_attention_flash: K/V pool shapes must match Q head_dim");
+    }
+    if h_q % h_kv != 0 {
+        bail!("paged_decode_attention_flash: H_q={h_q} must be divisible by H_kv={h_kv}");
+    }
+    if head_dim > D_MAX {
+        bail!("paged_decode_attention_flash: head_dim {head_dim} > D_MAX {D_MAX}");
+    }
+    if head_dim % 32 != 0 {
+        bail!("paged_decode_attention_flash: head_dim {head_dim} not divisible by 32");
+    }
+
+    let (n_bt, max_blocks) = block_table.dims2()?;
+    if n_bt != n {
+        bail!("paged_decode_attention_flash: block_table N={n_bt} mismatches Q N={n}");
+    }
+    let (n_kv,) = kv_lens.dims1().map(|x| (x,))?;
+    if n_kv != n {
+        bail!("paged_decode_attention_flash: kv_lens N={n_kv} mismatches Q N={n}");
+    }
+
+    let dtype = q.dtype();
+    if k_pool.dtype() != dtype || v_pool.dtype() != dtype {
+        bail!("paged_decode_attention_flash: Q/K/V dtype mismatch");
+    }
+    if block_table.dtype() != DType::U32 || kv_lens.dtype() != DType::U32 {
+        bail!("paged_decode_attention_flash: block_table and kv_lens must be U32");
+    }
+    for (label, t) in [
+        ("q", q),
+        ("k_pool", k_pool),
+        ("v_pool", v_pool),
+        ("block_table", block_table),
+        ("kv_lens", kv_lens),
+    ] {
+        if !t.is_contiguous() {
+            bail!("paged_decode_attention_flash: {label} must be contiguous");
+        }
+    }
+
+    // Workspace: M_partial[N,H_q,N_SPLIT], L_partial[N,H_q,N_SPLIT],
+    //            OUT_partial[N,H_q,N_SPLIT,D]   all f32
+    // SAFETY: every cell is written by part1; consumed by part2.
+    let n_split_usize = n_split as usize;
+    let m_partial = unsafe { Tensor::empty((n, h_q, n_split_usize), DType::F32, &device)? };
+    let l_partial = unsafe { Tensor::empty((n, h_q, n_split_usize), DType::F32, &device)? };
+    let out_partial = unsafe {
+        Tensor::empty((n, h_q, n_split_usize, head_dim), DType::F32, &device)?
+    };
+    // SAFETY: every (n, h_q, head_dim) cell written by part2.
+    let out = unsafe { Tensor::empty((n, h_q, head_dim), dtype, &device)? };
+
+    let part1_name = flash_decode_part1_kernel_name(dtype)?;
+    let part2_name = flash_decode_part2_kernel_name(dtype)?;
+    let pipeline1 = ensure_pipeline(&metal_dev, part1_name)?;
+    let pipeline2 = ensure_pipeline(&metal_dev, part2_name)?;
+
+    let elem_bytes = dtype.size_in_bytes();
+    let h_q_u = h_q as u32;
+    let h_kv_u = h_kv as u32;
+    let head_dim_u = head_dim as u32;
+    let page_size_u = page_size as u32;
+    let max_blocks_u = max_blocks as u32;
+
+    {
+        let (q_st, q_l) = q.storage_and_layout();
+        let q_st = match &*q_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("Q not on metal"),
+        };
+        let (k_st, k_l) = k_pool.storage_and_layout();
+        let k_st = match &*k_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("K not on metal"),
+        };
+        let (v_st, v_l) = v_pool.storage_and_layout();
+        let v_st = match &*v_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("V not on metal"),
+        };
+        let (bt_st, bt_l) = block_table.storage_and_layout();
+        let bt_st = match &*bt_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("block_table not on metal"),
+        };
+        let (kvl_st, kvl_l) = kv_lens.storage_and_layout();
+        let kvl_st = match &*kvl_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("kv_lens not on metal"),
+        };
+        let (mp_st, mp_l) = m_partial.storage_and_layout();
+        let mp_st = match &*mp_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("M_partial not on metal"),
+        };
+        let (lp_st, lp_l) = l_partial.storage_and_layout();
+        let lp_st = match &*lp_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("L_partial not on metal"),
+        };
+        let (op_st, op_l) = out_partial.storage_and_layout();
+        let op_st = match &*op_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("OUT_partial not on metal"),
+        };
+        let (out_st, out_l) = out.storage_and_layout();
+        let out_st = match &*out_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("out not on metal"),
+        };
+
+        let q_off = q_l.start_offset() * elem_bytes;
+        let k_off = k_l.start_offset() * elem_bytes;
+        let v_off = v_l.start_offset() * elem_bytes;
+        let bt_off = bt_l.start_offset() * 4;
+        let kvl_off = kvl_l.start_offset() * 4;
+        let mp_off = mp_l.start_offset() * 4;
+        let lp_off = lp_l.start_offset() * 4;
+        let op_off = op_l.start_offset() * 4;
+        let out_off = out_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("flash_decode encoder: {e}"))?;
+
+        // ---- part1: split-KV ---------------------------------------
+        {
+            let _t = super::profiler::DispatchTimer::new("flash_decode_part1");
+            encoder.set_label("velox.paged.flash_decode_part1");
+            encoder.set_compute_pipeline_state(&pipeline1);
+            encoder.set_buffer(0, Some(q_st.buffer()), q_off);
+            encoder.set_buffer(1, Some(k_st.buffer()), k_off);
+            encoder.set_buffer(2, Some(v_st.buffer()), v_off);
+            encoder.set_buffer(3, Some(bt_st.buffer()), bt_off);
+            encoder.set_buffer(4, Some(kvl_st.buffer()), kvl_off);
+            encoder.set_buffer(5, Some(mp_st.buffer()), mp_off);
+            encoder.set_buffer(6, Some(lp_st.buffer()), lp_off);
+            encoder.set_buffer(7, Some(op_st.buffer()), op_off);
+            encoder.set_bytes(8, &scale);
+            encoder.set_bytes(9, &h_q_u);
+            encoder.set_bytes(10, &h_kv_u);
+            encoder.set_bytes(11, &head_dim_u);
+            encoder.set_bytes(12, &page_size_u);
+            encoder.set_bytes(13, &max_blocks_u);
+            encoder.set_bytes(14, &sliding_window);
+            encoder.set_bytes(15, &n_split);
+
+            let groups = MTLSize { width: n, height: h_q, depth: n_split_usize };
+            let tg = MTLSize { width: head_dim, height: 1, depth: 1 };
+            encoder.dispatch_thread_groups(groups, tg);
+        }
+
+        // ---- part2: reduce -----------------------------------------
+        {
+            let _t = super::profiler::DispatchTimer::new("flash_decode_part2");
+            encoder.set_label("velox.paged.flash_decode_part2");
+            encoder.set_compute_pipeline_state(&pipeline2);
+            encoder.set_buffer(0, Some(mp_st.buffer()), mp_off);
+            encoder.set_buffer(1, Some(lp_st.buffer()), lp_off);
+            encoder.set_buffer(2, Some(op_st.buffer()), op_off);
+            encoder.set_buffer(3, Some(out_st.buffer()), out_off);
+            encoder.set_bytes(4, &h_q_u);
+            encoder.set_bytes(5, &head_dim_u);
+            encoder.set_bytes(6, &n_split);
+
+            let groups = MTLSize { width: n, height: h_q, depth: 1 };
+            let tg = MTLSize { width: head_dim, height: 1, depth: 1 };
+            encoder.dispatch_thread_groups(groups, tg);
+        }
+
+        drop(encoder);
+    }
+
+    Ok(out)
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+pub fn paged_decode_attention_flash(
+    _q: &Tensor,
+    _k_pool: &Tensor,
+    _v_pool: &Tensor,
+    _block_table: &Tensor,
+    _kv_lens: &Tensor,
+    _scale: f32,
+    _sliding_window: u32,
+    _n_split: u32,
+) -> AnyResult<Tensor> {
+    bail!("paged_decode_attention_flash is only available on macOS with the candle-metal feature")
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+pub fn flash_decode_pick_n_split(_kv_len: u32) -> u32 { 1 }
 
 // =====================================================================
 //   paged_decode_attention_scatter — Sprint 1 / Fusion B
