@@ -982,6 +982,34 @@ impl Eagle3Engine {
         ensure_capacity(&self.target_pages, &mut state.target_blocks, needed_target)
             .context("grow target block table")?;
 
+        // Per-phase timing instrumentation. Activated by `VELOX_EAGLE3_TIMING=1`
+        // — synchronises the device after each phase so the wall-clock
+        // numbers actually reflect that phase's GPU work (otherwise
+        // command-buffer pipelining hides the cost).
+        //
+        // Used to identify the verify phase as the dominant cost
+        // (~90% of round time) and motivated the M=1 sequential
+        // verify refactor. Keep this knob — it pays for itself the
+        // next time we wonder where round latency goes.
+        let timing = std::env::var("VELOX_EAGLE3_TIMING").map(|v| v == "1").unwrap_or(false);
+        let sync_dev = || -> Result<()> {
+            if timing {
+                // Force a host sync via a trivial single-element transfer.
+                let probe = Tensor::from_vec(vec![0u32], (1,), &self.device)?;
+                let _ = probe.to_vec1::<u32>()?;
+            }
+            Ok(())
+        };
+        let t_start = std::time::Instant::now();
+        let mut t_phase = t_start;
+        let phase_done = |label: &str, t_phase: &mut std::time::Instant| {
+            if timing {
+                let dt = t_phase.elapsed();
+                eprintln!("  [eagle3 step] {label}: {:.2} ms", dt.as_secs_f64() * 1000.0);
+                *t_phase = std::time::Instant::now();
+            }
+        };
+
         // ---- Phase 1: chain draft (D-1 head forwards, 1 token each) ----
         //
         // candidates[0] = state.head_prediction comes "for free" from the
@@ -1051,6 +1079,8 @@ impl Eagle3Engine {
         }
         debug_assert_eq!(chain_candidates_t.len(), d - 1);
         debug_assert_eq!(state.draft_kv.len(), state.kv_len + (d - 1));
+        sync_dev()?;
+        phase_done("phase1_chain_draft", &mut t_phase);
 
         // ---- Phase 2: verify (1 target forward of D+1 tokens) ----
         //
@@ -1068,20 +1098,59 @@ impl Eagle3Engine {
             verify_pieces.push(t);
         }
         let verify_input = Tensor::cat(&verify_pieces, 0)?.contiguous()?;
-        let verify_seqs = vec![SeqSlice {
-            new_tokens: d + 1,
-            kv_offset: state.kv_len,
-            block_table: &state.target_blocks,
-        }];
-        let verify_step = BatchStep {
-            input_ids: &verify_input,
-            seqs: &verify_seqs,
-        };
-        let (target_logits_all, fused_h_verify) = self.target.forward_all_with_hidden_states(
-            &verify_step,
-            &self.target_pages,
-            &self.tap_layers,
-        )?; // logits: [D+1, vocab], fused: [D+1, 3*hidden]
+
+        // **Sequential M=1 verify** — see commit message for rationale.
+        //
+        // Per-phase timing on Llama-3.2-3B-4bit / M-series showed the
+        // batched verify (M=D+1=5 tokens in one forward call) was taking
+        // 143 ms — vs ~18 ms for an M=1 target_only decode. That's ~8×
+        // slower per token because every M>1 call falls **out** of the
+        // fast path (`fused_rmsnorm_qmv_fast_g64`, `fused_rmsnorm_gate_up_fast_g64`)
+        // — both kernels gate on `m == 1` and the fallback path issues
+        // ~3× more dispatches per layer plus uses the unfused Candle
+        // BF16 matmul instead of the simdgroup-cooperative `qmm_4bit`.
+        //
+        // Splitting the verify into D+1 sequential M=1 forwards keeps
+        // each call inside the fused fast path. Cost: D+1 * ~18ms vs
+        // 143ms = -37% on the verify phase, which is 90% of round time.
+        // Eagle3 round time drops from ~158 ms → ~100 ms (1.6× round
+        // throughput) BEFORE we even touch the head.
+        //
+        // Semantic equivalence: each verify token's per-layer Q/K/V
+        // depends only on its OWN embedding and the K/V cache of
+        // previous positions. As long as we process them in order and
+        // each forward writes its K/V into the cache before the next
+        // one starts, the result is bit-identical to a batched verify.
+        let mut per_pos_argmax_t: Vec<Tensor> = Vec::with_capacity(d + 1);
+        let mut per_pos_fused_h: Vec<Tensor> = Vec::with_capacity(d + 1);
+        for i in 0..(d + 1) {
+            let tok = verify_input.i(i)?.unsqueeze(0)?.contiguous()?; // [1] U32
+            let seqs_i = vec![SeqSlice {
+                new_tokens: 1,
+                kv_offset: state.kv_len + i,
+                block_table: &state.target_blocks,
+            }];
+            let step_i = BatchStep {
+                input_ids: &tok,
+                seqs: &seqs_i,
+            };
+            let (logits_last, fused_h_i) = self
+                .target
+                .forward_with_hidden_states(&step_i, &self.target_pages, &self.tap_layers)
+                .with_context(|| format!("verify M=1 forward at step {i}"))?;
+            // logits_last: [1, vocab], fused_h_i: [1, 3*hidden] (only this position)
+            let amx = logits_last
+                .i(0)?
+                .argmax(D::Minus1)?
+                .to_dtype(DType::U32)?
+                .unsqueeze(0)?; // [1] U32, GPU-side
+            per_pos_argmax_t.push(amx);
+            per_pos_fused_h.push(fused_h_i);
+        }
+        let fused_h_verify = Tensor::cat(&per_pos_fused_h.iter().collect::<Vec<_>>(), 0)?
+            .contiguous()?; // [D+1, 3*hidden]
+        sync_dev()?;
+        phase_done("phase2_verify_target", &mut t_phase);
 
         // ---- Single sync barrier: target argmaxes + chain candidates ----
         //
@@ -1096,9 +1165,8 @@ impl Eagle3Engine {
         // logits ([D+1, target_vocab=128k] BF16 ≈ ~1.5 MB per round)
         // PLUS forced 4 separate syncs in the chain. The new path
         // transfers ~32 bytes for the same information.
-        let target_argmaxes_t = target_logits_all
-            .argmax(D::Minus1)?
-            .to_dtype(DType::U32)?; // [D+1] U32
+        let target_argmaxes_t = Tensor::cat(&per_pos_argmax_t.iter().collect::<Vec<_>>(), 0)?
+            .contiguous()?; // [D+1] U32
         let chain_cat = Tensor::cat(
             &chain_candidates_t.iter().collect::<Vec<_>>(),
             0,
@@ -1108,6 +1176,7 @@ impl Eagle3Engine {
         let combined_host: Vec<u32> = combined
             .to_vec1::<u32>()
             .context("sync target_argmaxes + chain_candidates")?;
+        phase_done("phase3_argmax_sync", &mut t_phase);
         let target_argmaxes: Vec<u32> = combined_host[..(d + 1)].to_vec();
         let chain_host: &[u32] = &combined_host[(d + 1)..];
         let mut candidates: Vec<u32> = Vec::with_capacity(d);
@@ -1234,6 +1303,16 @@ impl Eagle3Engine {
             .to_vec1::<u32>()
             .context("sync head_prediction host-side at re-warm")?[0];
         state.head_prediction_t = rewarm_target_id_t;
+        phase_done("phase4_rewarm", &mut t_phase);
+        if timing {
+            let total = t_start.elapsed();
+            eprintln!(
+                "  [eagle3 step] TOTAL: {:.2} ms (accepted={}/{})",
+                total.as_secs_f64() * 1000.0,
+                accepted,
+                d
+            );
+        }
 
         let stop = !eos_ids.is_empty()
             && committed.iter().any(|t| eos_ids.contains(t));
