@@ -1744,6 +1744,75 @@ impl PagedQwen3 {
         Ok(self.embed_tokens.forward(ids)?)
     }
 
+    /// Combined [`Self::forward_all`] + Eagle3 hidden-state capture.
+    /// Returns `(logits_all [total, vocab], fused_h [total, 3*hidden])`.
+    /// Used in the Eagle3 verify pass which needs both per-position
+    /// logits (for accept logic) and per-position fused hidden states
+    /// (to seed the head's KV cache for the next round).
+    pub fn forward_all_with_hidden_states(
+        &self,
+        step: &BatchStep<'_>,
+        pages: &PagedKvCache,
+        tap_layers: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        if tap_layers.len() != 3 {
+            anyhow::bail!(
+                "Eagle3 fusion requires exactly 3 tap_layers, got {}",
+                tap_layers.len()
+            );
+        }
+        for w in tap_layers.windows(2) {
+            if w[0] >= w[1] {
+                anyhow::bail!("tap_layers must be strictly sorted: {:?}", tap_layers);
+            }
+        }
+        let n_layers = self.cfg.num_hidden_layers;
+        for &l in tap_layers {
+            if l >= n_layers {
+                anyhow::bail!(
+                    "tap_layer {} out of range (model has {} layers)",
+                    l,
+                    n_layers
+                );
+            }
+        }
+
+        let total = step.input_ids.dim(0)?;
+        debug_assert_eq!(total, step.seqs.iter().map(|s| s.new_tokens).sum::<usize>());
+
+        let mut h = self.embed_tokens.forward(step.input_ids)?;
+
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        let decode_meta = DecodeMeta::try_build(step.seqs, pages.page_size(), &self.device)?;
+
+        let mut taps: Vec<Option<Tensor>> = vec![None; tap_layers.len()];
+        for (i, layer) in self.layers.iter().enumerate() {
+            h = layer.forward(
+                &h,
+                step.seqs,
+                pages,
+                #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+                decode_meta.as_ref(),
+            )?;
+            if let Some(slot) = tap_layers.iter().position(|&t| t == i) {
+                taps[slot] = Some(h.clone());
+            }
+        }
+
+        let taps_full: Vec<Tensor> = taps
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                t.ok_or_else(|| anyhow!("tap layer {} ({}) was never reached", i, tap_layers[i]))
+            })
+            .collect::<Result<_>>()?;
+        let fused_h = Tensor::cat(&taps_full.iter().collect::<Vec<_>>(), candle_core::D::Minus1)?;
+
+        let h_norm = self.norm.forward(&h)?;
+        let logits = self.lm_head.forward(&h_norm)?;
+        Ok((logits, fused_h))
+    }
+
     /// Like [`Self::forward`] but returns logits for **every** input
     /// position, not just the last per-request. Shape: `[total_tokens, vocab]`.
     /// Used by speculative decoding's verification pass, which needs one

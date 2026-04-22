@@ -60,12 +60,15 @@
 //!   * Tree-based accept logic + scheduler integration.
 //!   * E2E benchmarks.
 
+use super::pages::PagedKvCache;
+use super::qwen3::{BatchStep, PagedQwen3, SeqSlice};
 use anyhow::{anyhow, bail, Context, Result};
-use candle_core::{DType, Device, Module, Tensor, D};
+use candle_core::{DType, Device, IndexOp, Module, Tensor, D};
 use candle_nn::{linear_no_bias, ops::softmax, rms_norm, Linear, RmsNorm, VarBuilder};
 use safetensors::SafeTensors;
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Maximum RoPE position the draft head will ever see. The Eagle3 head
 /// only ever drafts a handful of tokens past the target's `kv_len`, so
@@ -272,8 +275,8 @@ impl Eagle3Head {
 
     /// Single-shot forward over `T` positions. **No KV cache reuse** —
     /// causal attention is recomputed from scratch on every call. This
-    /// is correct for the phase-1 building block; phase 2 will add a
-    /// per-request KV cache when wired into the spec-decode scheduler.
+    /// is correct for the phase-1 smoke-test building block; production
+    /// use should call [`Self::forward_step_cached`].
     ///
     /// Inputs:
     ///
@@ -291,15 +294,49 @@ impl Eagle3Head {
         embed: &Tensor,
         pos_offset: usize,
     ) -> Result<Tensor> {
+        let (logits, _h, _k, _v) =
+            self.forward_step_cached(fused_h, embed, None, pos_offset)?;
+        Ok(logits)
+    }
+
+    /// Production single-step forward with optional KV-cache reuse.
+    ///
+    /// Mirrors the reference implementation in `SafeAILab/EAGLE`'s
+    /// `cnets.py::Model.forward`: the input projection layer `fc`
+    /// (3·hidden → hidden) is applied **only when** the input is the
+    /// fused 3-layer feature; subsequent draft steps feed the head's
+    /// own previous hidden output (already of width `hidden`) and
+    /// skip `fc`. This is what makes Eagle3 a recurrent drafter.
+    ///
+    /// Inputs:
+    ///
+    /// * `hidden_in`   `[T, dim]` where `dim ∈ {3·hidden, hidden}`.
+    /// * `embed`       `[T, hidden]` — embedding of the *previously
+    ///                  committed* token at each of those positions
+    ///                  (i.e. the token whose next-token logits we want
+    ///                  to predict at position i).
+    /// * `past_kv`     `Some((k_cache [n_kv, S, d], v_cache [n_kv, S, d]))`
+    ///                  containing previously-cached K/V; `None` for
+    ///                  the very first call. The new K/V tensors
+    ///                  returned in the result are **only the new T
+    ///                  rows**; the caller is responsible for
+    ///                  concatenating them into its cache.
+    /// * `pos_offset`  absolute RoPE starting position. Equal to the
+    ///                  past KV length (= `S`).
+    ///
+    /// Returns `(logits [T, draft_vocab], h_out [T, hidden], k_new
+    /// [n_kv, T, d], v_new [n_kv, T, d])`. The `h_out` tensor is the
+    /// final post-residual hidden state — feed it back as `hidden_in`
+    /// (no `fc`) for the next chained draft step.
+    pub fn forward_step_cached(
+        &self,
+        hidden_in: &Tensor,
+        embed: &Tensor,
+        past_kv: Option<(&Tensor, &Tensor)>,
+        pos_offset: usize,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
         let cfg = &self.cfg;
-        let (t, three_h) = fused_h.dims2()?;
-        if three_h != 3 * cfg.hidden_size {
-            bail!(
-                "fused_h last-dim {} != 3*hidden_size {}",
-                three_h,
-                3 * cfg.hidden_size
-            );
-        }
+        let (t, in_dim) = hidden_in.dims2()?;
         let (te, h_e) = embed.dims2()?;
         if te != t || h_e != cfg.hidden_size {
             bail!(
@@ -319,14 +356,33 @@ impl Eagle3Head {
             );
         }
 
-        let h = self.fc.forward(fused_h)?;
-        let h_norm = self.input_ln.forward(&h)?;
-        let e_norm = self.hidden_ln.forward(embed)?;
-        let qkv_in = Tensor::cat(&[&h_norm, &e_norm], D::Minus1)?;
+        let h = if in_dim == 3 * cfg.hidden_size {
+            self.fc.forward(hidden_in)?
+        } else if in_dim == cfg.hidden_size {
+            hidden_in.clone()
+        } else {
+            bail!(
+                "hidden_in last-dim {} ∉ {{hidden ({}), 3*hidden ({})}}",
+                in_dim,
+                cfg.hidden_size,
+                3 * cfg.hidden_size
+            );
+        };
+
+        // Match SafeAILab/EAGLE cnets.py: `input_layernorm` is applied
+        // to the input embedding (`input_emb`), `hidden_norm` to the
+        // hidden state (`hidden_states` after `fc`), then concat
+        // `(input_emb, hidden_states)` along last dim. The Velox field
+        // names mirror the checkpoint key names to keep the loader
+        // straightforward, even though the role-vs-name mapping reads
+        // backwards at first glance.
+        let e_norm = self.input_ln.forward(embed)?;
+        let h_norm = self.hidden_ln.forward(&h)?;
+        let qkv_in = Tensor::cat(&[&e_norm, &h_norm], D::Minus1)?;
 
         let q = self.q_proj.forward(&qkv_in)?;
-        let k = self.k_proj.forward(&qkv_in)?;
-        let v = self.v_proj.forward(&qkv_in)?;
+        let k_new = self.k_proj.forward(&qkv_in)?;
+        let v_new = self.v_proj.forward(&qkv_in)?;
 
         let n_h = cfg.num_attention_heads;
         let n_kv = cfg.num_key_value_heads;
@@ -334,27 +390,54 @@ impl Eagle3Head {
 
         // [T, n_h*d] -> [n_h, T, d]
         let q = q.reshape((t, n_h, d))?.permute((1, 0, 2))?.contiguous()?;
-        let k = k.reshape((t, n_kv, d))?.permute((1, 0, 2))?.contiguous()?;
-        let v = v.reshape((t, n_kv, d))?.permute((1, 0, 2))?.contiguous()?;
+        let k_new = k_new
+            .reshape((t, n_kv, d))?
+            .permute((1, 0, 2))?
+            .contiguous()?;
+        let v_new = v_new
+            .reshape((t, n_kv, d))?
+            .permute((1, 0, 2))?
+            .contiguous()?;
 
-        let (q, k) = self.rope.apply_at_offset(&q, &k, pos_offset)?;
+        let (q, k_new_rope) = self.rope.apply_at_offset(&q, &k_new, pos_offset)?;
 
-        // GQA: tile k/v from `n_kv` heads up to `n_h` heads so we can
-        // do a single batched matmul instead of one matmul per kv-group.
+        // Build the full K/V used by attention: concat past + new along
+        // the time axis. We store the post-RoPE K in the cache, which
+        // is the same convention used by every transformers / vllm
+        // implementation we've checked.
+        let (k_full, v_full, kv_len) = match past_kv {
+            None => (k_new_rope.clone(), v_new.clone(), t),
+            Some((k_past, v_past)) => {
+                let s = k_past.dim(1)?;
+                let k_full = Tensor::cat(&[k_past, &k_new_rope], 1)?.contiguous()?;
+                let v_full = Tensor::cat(&[v_past, &v_new], 1)?.contiguous()?;
+                (k_full, v_full, s + t)
+            }
+        };
+
+        // GQA tile.
         let groups = n_h / n_kv;
-        let k = if groups > 1 { tile_kv(&k, groups)? } else { k };
-        let v = if groups > 1 { tile_kv(&v, groups)? } else { v };
+        let k_full = if groups > 1 {
+            tile_kv(&k_full, groups)?
+        } else {
+            k_full
+        };
+        let v_full = if groups > 1 {
+            tile_kv(&v_full, groups)?
+        } else {
+            v_full
+        };
 
-        // Causal SDPA over [n_h, T, d].
+        // Causal SDPA over [n_h, T, kv_len].
         let scale = (d as f64).sqrt().recip();
-        let scores = (q.matmul(&k.transpose(D::Minus2, D::Minus1)?)? * scale)?;
+        let scores = (q.matmul(&k_full.transpose(D::Minus2, D::Minus1)?)? * scale)?;
         let scores = if t > 1 {
-            apply_causal_mask(&scores, t)?
+            apply_causal_mask_with_past(&scores, t, kv_len)?
         } else {
             scores
         };
         let attn = softmax(&scores, D::Minus1)?;
-        let attn_out = attn.matmul(&v)?; // [n_h, T, d]
+        let attn_out = attn.matmul(&v_full)?; // [n_h, T, d]
 
         let attn_out = attn_out
             .permute((1, 0, 2))?
@@ -362,17 +445,18 @@ impl Eagle3Head {
             .reshape((t, n_h * d))?;
         let attn_out = self.o_proj.forward(&attn_out)?;
         let h = (h + attn_out)?;
-        let h = self.post_attn_ln.forward(&h)?;
+        let residual = h.clone();
+        let h_post = self.post_attn_ln.forward(&h)?;
 
-        let gate = self.gate_proj.forward(&h)?;
-        let up = self.up_proj.forward(&h)?;
+        let gate = self.gate_proj.forward(&h_post)?;
+        let up = self.up_proj.forward(&h_post)?;
         let act = candle_nn::ops::silu(&gate)?;
         let mlp_out = self.down_proj.forward(&(act * up)?)?;
-        let h = (h + mlp_out)?;
+        let h_out = (residual + mlp_out)?;
 
-        let h = self.final_norm.forward(&h)?;
-        let logits = self.lm_head.forward(&h)?;
-        Ok(logits)
+        let h_normed = self.final_norm.forward(&h_out)?;
+        let logits = self.lm_head.forward(&h_normed)?;
+        Ok((logits, h_out, k_new_rope, v_new))
     }
 
     /// Convert a slice of draft vocab ids to target vocab ids using
@@ -479,6 +563,120 @@ fn load_mapping_tables(
     Ok((d2t, t2d))
 }
 
+/// Single-sequence in-memory KV cache for an [`Eagle3Head`]. The
+/// draft head is a single decoder layer so we only carry one (K,V)
+/// pair per request, of shape `[n_kv_heads, kv_len, head_dim]`.
+///
+/// We don't share Velox's [`PagedKvCache`] for two reasons:
+///
+///   1. The draft KV grows by **at most a few tokens per round** (≤ D
+///      rejected drafts). A paged KV brings dispatch overhead that
+///      dwarfs the actual K/V appends.
+///   2. We need easy `truncate_to(len)` semantics to discard rejected
+///      draft tokens without freeing pages mid-generation.
+///
+/// Storage is "growing chunks": each `forward_step_cached` appends
+/// the K/V it produced; `assemble()` materialises the full
+/// `[n_kv, kv_len, d]` view by `Tensor::cat` when the next forward
+/// needs it. We keep up to one large chunk so the typical hot path
+/// (one token appended per call) doesn't have to re-cat the whole
+/// history every step — instead we accumulate into a fragmented
+/// list and only re-cat when querying. This is fine because the cache
+/// is always read in-bulk, not row-by-row.
+#[derive(Debug, Default)]
+pub struct Eagle3Cache {
+    k_chunks: Vec<Tensor>,
+    v_chunks: Vec<Tensor>,
+    kv_len: usize,
+}
+
+impl Eagle3Cache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.kv_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kv_len == 0
+    }
+
+    /// Append a `[n_kv, T, d]` K/V pair produced by a forward step.
+    pub fn append(&mut self, k_new: Tensor, v_new: Tensor) -> Result<()> {
+        let kt = k_new.dim(1)?;
+        let vt = v_new.dim(1)?;
+        if kt != vt {
+            bail!("k_new T={} != v_new T={}", kt, vt);
+        }
+        self.k_chunks.push(k_new);
+        self.v_chunks.push(v_new);
+        self.kv_len += kt;
+        Ok(())
+    }
+
+    /// Materialise the past K/V as `(k [n_kv, kv_len, d], v [n_kv,
+    /// kv_len, d])`. Returns `None` if the cache is empty (no past).
+    pub fn assemble(&self) -> Result<Option<(Tensor, Tensor)>> {
+        if self.k_chunks.is_empty() {
+            return Ok(None);
+        }
+        if self.k_chunks.len() == 1 {
+            return Ok(Some((self.k_chunks[0].clone(), self.v_chunks[0].clone())));
+        }
+        let k_refs: Vec<&Tensor> = self.k_chunks.iter().collect();
+        let v_refs: Vec<&Tensor> = self.v_chunks.iter().collect();
+        let k = Tensor::cat(&k_refs, 1)?;
+        let v = Tensor::cat(&v_refs, 1)?;
+        Ok(Some((k, v)))
+    }
+
+    /// Drop trailing rows so the cache holds exactly `target_len`
+    /// positions. Used after a verify round to roll back rejected
+    /// draft K/V entries.
+    pub fn truncate_to(&mut self, target_len: usize) -> Result<()> {
+        if target_len > self.kv_len {
+            bail!(
+                "truncate_to({}) > current kv_len {}",
+                target_len,
+                self.kv_len
+            );
+        }
+        while self.kv_len > target_len {
+            let last_t = self
+                .k_chunks
+                .last()
+                .map(|t| t.dim(1).unwrap_or(0))
+                .unwrap_or(0);
+            let extra = self.kv_len - target_len;
+            if extra >= last_t {
+                self.k_chunks.pop();
+                self.v_chunks.pop();
+                self.kv_len -= last_t;
+            } else {
+                let new_t = last_t - extra;
+                let last_idx = self.k_chunks.len() - 1;
+                let new_k = self.k_chunks[last_idx].narrow(1, 0, new_t)?.contiguous()?;
+                let new_v = self.v_chunks[last_idx].narrow(1, 0, new_t)?.contiguous()?;
+                self.k_chunks[last_idx] = new_k;
+                self.v_chunks[last_idx] = new_v;
+                self.kv_len = target_len;
+            }
+        }
+        // Compact aggressively so we never spam Tensor::cat on a
+        // long chunk list. After many verify cycles the chunk count
+        // could otherwise grow to tens of fragments.
+        if self.k_chunks.len() > 4 {
+            if let Some((k, v)) = self.assemble()? {
+                self.k_chunks = vec![k];
+                self.v_chunks = vec![v];
+            }
+        }
+        Ok(())
+    }
+}
+
 fn tile_kv(t: &Tensor, groups: usize) -> Result<Tensor> {
     // [n_kv, T, d] -> [n_kv * groups, T, d]
     let (nkv, l, d) = t.dims3()?;
@@ -490,18 +688,548 @@ fn tile_kv(t: &Tensor, groups: usize) -> Result<Tensor> {
     Ok(t)
 }
 
-fn apply_causal_mask(scores: &Tensor, t: usize) -> Result<Tensor> {
+/// Build a causal mask of shape `[T, kv_len]` where the last `T`
+/// columns form a lower-triangular pattern and the first `kv_len - T`
+/// columns are unmasked (i.e. attend to all past KV positions). Used
+/// when the K/V cache holds `kv_len - T` past rows on which the
+/// current `T` queries attend without any masking.
+fn apply_causal_mask_with_past(scores: &Tensor, t: usize, kv_len: usize) -> Result<Tensor> {
     let dev = scores.device();
     let dtype = scores.dtype();
-    let mut mask = Vec::with_capacity(t * t);
+    let past = kv_len - t;
+    let mut mask = Vec::with_capacity(t * kv_len);
     for i in 0..t {
-        for j in 0..t {
-            mask.push(if j > i { f32::NEG_INFINITY } else { 0.0 });
+        for j in 0..kv_len {
+            let q_pos = past + i;
+            mask.push(if j > q_pos { f32::NEG_INFINITY } else { 0.0 });
         }
     }
-    let mask = Tensor::from_vec(mask, (t, t), dev)?.to_dtype(dtype)?;
-    let scores = scores.broadcast_add(&mask)?;
-    Ok(scores)
+    let mask = Tensor::from_vec(mask, (t, kv_len), dev)?.to_dtype(dtype)?;
+    Ok(scores.broadcast_add(&mask)?)
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Eagle3Engine — speculative decoding engine wiring a target
+// PagedQwen3/Llama through its 3-layer hidden-state taps into the
+// Eagle3 draft head.
+//
+// Per-round cost in steady state (chain mode, draft_k=D):
+//
+//   * D head forwards (1 token each) for the chain draft phase.
+//   * 1 target forward (D+1 tokens) for verify, with hidden-state
+//     capture.
+//   * 1 head forward (1 token) to re-warm `last_h_head` from the new
+//     bonus position. The re-warm is necessary because chained drafts
+//     beyond the accept frontier carry stale recurrent state.
+//
+// Yields `accepted + 1` committed tokens per round, where
+// `0 ≤ accepted ≤ D`.
+//
+// Speedup ≈ `(accepted + 1) / (1 + (D + 1) · head_cost_ratio)`
+//   with head_cost_ratio ≈ head_forward_us / target_forward_us.
+//   For Llama-3.2-3B target + ~200M Eagle3 head: ~0.05.
+//   With accepted ≈ 2.5 and D=4: ~2.5x speedup expected.
+// ────────────────────────────────────────────────────────────────────
+
+/// Speculative decoding engine: a target [`PagedQwen3`] (Llama or
+/// Qwen3) wired through 3-layer hidden-state taps into an Eagle3
+/// draft head. Single-sequence; multi-request batching is queued for
+/// a follow-up sprint.
+pub struct Eagle3Engine {
+    pub target: Arc<PagedQwen3>,
+    pub target_pages: Arc<PagedKvCache>,
+    pub head: Arc<Eagle3Head>,
+    /// Layer indices (0-based) whose post-residual hidden state is
+    /// captured to feed the head. Must contain exactly 3 entries
+    /// (low/mid/high), strictly sorted, all in-range for the target.
+    pub tap_layers: [usize; 3],
+    pub vocab_size: usize,
+    pub device: Device,
+}
+
+impl Eagle3Engine {
+    pub fn new(
+        target: Arc<PagedQwen3>,
+        target_pages: Arc<PagedKvCache>,
+        head: Arc<Eagle3Head>,
+        tap_layers: [usize; 3],
+    ) -> Result<Self> {
+        let tcfg = target.config();
+        if tcfg.vocab_size != head.cfg.vocab_size {
+            bail!(
+                "target vocab_size ({}) != head vocab_size ({})",
+                tcfg.vocab_size,
+                head.cfg.vocab_size
+            );
+        }
+        if tcfg.hidden_size != head.cfg.hidden_size {
+            bail!(
+                "target hidden_size ({}) != head hidden_size ({})",
+                tcfg.hidden_size,
+                head.cfg.hidden_size
+            );
+        }
+        let n_layers = tcfg.num_hidden_layers;
+        for &l in &tap_layers {
+            if l >= n_layers {
+                bail!(
+                    "tap_layer {} out of range (target has {} layers)",
+                    l,
+                    n_layers
+                );
+            }
+        }
+        for w in tap_layers.windows(2) {
+            if w[0] >= w[1] {
+                bail!("tap_layers must be strictly sorted: {:?}", tap_layers);
+            }
+        }
+        let device = target_pages.device().clone();
+        Ok(Self {
+            vocab_size: tcfg.vocab_size,
+            target,
+            target_pages,
+            head,
+            tap_layers,
+            device,
+        })
+    }
+}
+
+/// Per-request mutable state for one in-flight speculative decode.
+pub struct Eagle3State {
+    /// Target KV pages owned by this request.
+    pub target_blocks: Vec<u32>,
+    /// Head's K/V cache, length always equal to `kv_len` after a
+    /// successful round (post re-warm).
+    pub draft_kv: Eagle3Cache,
+    /// Logical KV length consumed (positions [0..kv_len-1] are
+    /// committed in target_blocks; head_kv has the same range).
+    pub kv_len: usize,
+    /// Last committed token, NOT yet in either KV. Either the
+    /// prompt's final token (right after prefill) or the previous
+    /// round's bonus token.
+    pub last_token: u32,
+    /// Head's hidden output at position `kv_len - 1`, used as the
+    /// recurrent input for the first chained draft of the next round.
+    /// Shape `[hidden]`. `fc` will be skipped when this is fed
+    /// (input dim equals hidden_size).
+    pub last_h_head: Tensor,
+    /// Head's argmax prediction from the most recent forward at position
+    /// `kv_len - 1`. This is `candidates[0]` for the next round and is
+    /// what SGLang calls `topk_index` from `capture_for_decode`. We
+    /// prepend it to the chain so that `acc_0` stays in the
+    /// training distribution (h_head paired with embed of head's own
+    /// next-token prediction, not embed(state.last_token)).
+    pub head_prediction: u32,
+    /// All committed token IDs (prompt + accepted + bonus).
+    pub tokens: Vec<u32>,
+}
+
+/// Result of one Eagle3 round.
+#[derive(Debug)]
+pub struct Eagle3RoundOutcome {
+    /// Tokens committed this round. Length = `accepted + 1`.
+    pub committed_tokens: Vec<u32>,
+    /// Number of head-drafted candidates that matched target. In
+    /// `0..=draft_k`.
+    pub accepted: usize,
+    /// True if the bonus token equals one of the EOS ids and the
+    /// caller should stop generation.
+    pub stop: bool,
+    /// Per-position draft candidates produced by the head this round
+    /// (length = `draft_k`). Useful for diagnostics: lets callers
+    /// compute per-position acceptance rates (acc_0, acc_1, ...).
+    pub draft_candidates: Vec<u32>,
+    /// Per-position target argmaxes from the verify pass (length =
+    /// `draft_k + 1`; last entry is the bonus token's source).
+    pub target_argmaxes: Vec<u32>,
+}
+
+impl Eagle3Engine {
+    /// Prefill both target and head, mirroring SGLang's EAGLE3 convention
+    /// so the head's recurrent state aligns with the distribution it was
+    /// trained on (TTT). Concretely:
+    ///
+    /// 1. Target processes the **full** `prompt` (n tokens). We extract
+    ///    its argmax-of-last-logit as the greedily-committed first new
+    ///    token (this is what SGLang calls `verified_id`).
+    /// 2. Head processes `input_ids = prompt[1..n] ++ [first_new_token]`
+    ///    (shifted by one, so position `i` pairs `target_h[i]` with
+    ///    `embed(prompt[i+1])`, and the very last position pairs
+    ///    `target_h[n-1]` with `embed(first_new_token)`).
+    /// 3. `state.last_token = first_new_token`,
+    ///    `state.kv_len = n`,
+    ///    `state.tokens = prompt ++ [first_new_token]`,
+    ///    `state.last_h_head = h_head[n-1]` (the recurrent state that
+    ///    predicts the **second** new token).
+    ///
+    /// This matches `EagleDraftInput.prepare_for_extend` in
+    /// `python/sglang/srt/speculative/eagle_info.py`, where the head's
+    /// `input_ids` are shifted to end with `verified_id`. Without this
+    /// shift the head sees a state distribution it was never trained on
+    /// and acceptance collapses past `acc_0`.
+    pub fn prefill(&self, prompt: &[u32]) -> Result<Eagle3State> {
+        if prompt.len() < 2 {
+            bail!("Eagle3 prefill requires a prompt with at least 2 tokens");
+        }
+        let n = prompt.len();
+        let ps = self.target_pages.page_size();
+        // Reserve enough pages for the prompt plus one round of verify
+        // (D + 1 tokens at most). The engine grows the table on demand
+        // afterwards via `ensure_capacity`, so this is just a starting
+        // budget.
+        let pages_needed = (n + 1 + ps - 1) / ps;
+        let target_blocks = self
+            .target_pages
+            .alloc(pages_needed)
+            .context("alloc target prefill pages")?;
+
+        // ---- Target prefill on the FULL prompt ----
+        let target_input = Tensor::from_vec(prompt.to_vec(), (n,), &self.device)?;
+        let target_seqs = vec![SeqSlice {
+            new_tokens: n,
+            kv_offset: 0,
+            block_table: &target_blocks,
+        }];
+        let target_step = BatchStep {
+            input_ids: &target_input,
+            seqs: &target_seqs,
+        };
+        let (logits_last, fused_h) = self.target.forward_with_hidden_states(
+            &target_step,
+            &self.target_pages,
+            &self.tap_layers,
+        )?; // logits_last: [1, vocab], fused_h: [n, 3*hidden]
+
+        // Greedy argmax of target's last logit = the first new token.
+        // We commit it now (SGLang's `verified_id` semantics).
+        let logits_row = logits_last.i(0)?;
+        let first_new_token = argmax_u32_from_logits(&logits_row)
+            .context("greedy argmax for first_new_token")?;
+
+        // ---- Head prefill: input_ids = prompt[1..n] ++ [first_new_token] ----
+        let mut shifted_ids: Vec<u32> = Vec::with_capacity(n);
+        shifted_ids.extend_from_slice(&prompt[1..n]);
+        shifted_ids.push(first_new_token);
+        let head_input_ids = Tensor::from_vec(shifted_ids, (n,), &self.device)?;
+        let head_embed = self
+            .target
+            .embed_tokens(&head_input_ids)?
+            .to_dtype(self.head.dtype)?;
+
+        let mut draft_kv = Eagle3Cache::new();
+        let (head_logits, h_out, k_new, v_new) =
+            self.head
+                .forward_step_cached(&fused_h, &head_embed, None, 0)?;
+        draft_kv.append(k_new, v_new)?;
+        // h_head[n-1] = recurrent seed for the first chained draft, which
+        // will predict the **second** new token (since first_new_token is
+        // already committed as state.last_token).
+        let last_h_head = h_out.i(n - 1)?.contiguous()?; // [hidden]
+        // Head's argmax at the same position = its prediction for the
+        // first token after first_new_token. SGLang calls this `topk_index`
+        // and feeds it as the chain's first input. See
+        // `capture_for_decode` in eagle_worker.py.
+        let head_logits_last = head_logits.i(n - 1)?.contiguous()?;
+        let head_draft_id = argmax_u32_from_logits(&head_logits_last)
+            .context("greedy argmax for head_prediction at prefill")?;
+        // head outputs draft-vocab logits; map to target vocab so the
+        // value can be embedded via target.embed_tokens AND compared
+        // against target argmax in the next round.
+        let head_prediction = self.head.draft_to_target(&[head_draft_id])?[0];
+
+        let mut tokens = prompt.to_vec();
+        tokens.push(first_new_token);
+
+        Ok(Eagle3State {
+            target_blocks,
+            draft_kv,
+            kv_len: n,
+            last_token: first_new_token,
+            last_h_head,
+            head_prediction,
+            tokens,
+        })
+    }
+
+    /// Run one Eagle3 round. See module docs for the per-round
+    /// protocol and KV bookkeeping. Returns the committed tokens and
+    /// acceptance count.
+    pub fn step(
+        &self,
+        state: &mut Eagle3State,
+        draft_k: usize,
+        eos_ids: &[u32],
+    ) -> Result<Eagle3RoundOutcome> {
+        if draft_k < 2 {
+            bail!("draft_k must be ≥ 2 (one prefill candidate + ≥1 chain step)");
+        }
+        let d = draft_k;
+        let ps = self.target_pages.page_size();
+        let needed_target = (state.kv_len + d + 1 + ps - 1) / ps;
+        ensure_capacity(&self.target_pages, &mut state.target_blocks, needed_target)
+            .context("grow target block table")?;
+
+        // ---- Phase 1: chain draft (D-1 head forwards, 1 token each) ----
+        //
+        // candidates[0] = state.head_prediction comes "for free" from the
+        // previous prefill / re-warm forward. Then we chain D-1 more
+        // forwards, each producing one new candidate. Total: D candidates.
+        //
+        // Crucially, chain step 0 feeds embed(state.head_prediction) (NOT
+        // embed(state.last_token)). This matches the head's TTT training
+        // distribution: at training time, the head's recurrent state
+        // h_head_t is paired with embed(its own prediction at step t).
+        // Mismatching this (e.g. feeding embed(state.last_token) twice)
+        // breaks per-position acceptance past acc_0.
+        //
+        // We thread `running_kv` through the loop instead of calling
+        // draft_kv.assemble() each step: that would re-cat the entire
+        // history per step (O(kv_len) extra work × D steps). Here we
+        // just `cat` the new K/V row onto the running tensor each
+        // iteration (O(1) appends per step in practice).
+        let mut candidates: Vec<u32> = Vec::with_capacity(d);
+        candidates.push(state.head_prediction);
+        let mut h_outs: Vec<Tensor> = Vec::with_capacity(d - 1);
+        let initial_past = state.draft_kv.assemble()?; // Option<(K,V)>
+        let (mut running_k, mut running_v): (Option<Tensor>, Option<Tensor>) = match initial_past {
+            None => (None, None),
+            Some((k, v)) => (Some(k), Some(v)),
+        };
+
+        let mut h_in = state.last_h_head.clone(); // [hidden]
+        let mut prev_token = state.head_prediction;
+        for step_i in 0..(d - 1) {
+            let input_h = h_in.unsqueeze(0)?; // [1, hidden]
+            let prev_tok_t = Tensor::from_vec(vec![prev_token], (1,), &self.device)?;
+            let input_e = self
+                .target
+                .embed_tokens(&prev_tok_t)?
+                .to_dtype(self.head.dtype)?; // [1, hidden]
+            let pos_offset = state.kv_len + step_i;
+            let past_kv = match (&running_k, &running_v) {
+                (Some(k), Some(v)) => Some((k, v)),
+                _ => None,
+            };
+            let (logits, h_out, k_new, v_new) =
+                self.head
+                    .forward_step_cached(&input_h, &input_e, past_kv, pos_offset)?;
+            // Argmax draft_id then map to target id.
+            let draft_id =
+                argmax_u32_from_logits(&logits.i(0)?)?;
+            let target_id = self.head.draft_to_target(&[draft_id])?[0];
+
+            // Update running cache (cat onto previous history).
+            running_k = Some(match running_k {
+                None => k_new.clone(),
+                Some(prev) => Tensor::cat(&[&prev, &k_new], 1)?.contiguous()?,
+            });
+            running_v = Some(match running_v {
+                None => v_new.clone(),
+                Some(prev) => Tensor::cat(&[&prev, &v_new], 1)?.contiguous()?,
+            });
+            // Persist the per-step k/v in the engine's truncatable cache.
+            state.draft_kv.append(k_new, v_new)?;
+
+            candidates.push(target_id);
+            h_outs.push(h_out.squeeze(0)?.contiguous()?);
+            h_in = h_outs.last().unwrap().clone();
+            prev_token = target_id;
+        }
+        debug_assert_eq!(candidates.len(), d);
+        debug_assert_eq!(state.draft_kv.len(), state.kv_len + (d - 1));
+
+        // ---- Phase 2: verify (1 target forward of D+1 tokens) ----
+        let mut verify_inputs: Vec<u32> = Vec::with_capacity(d + 1);
+        verify_inputs.push(state.last_token);
+        verify_inputs.extend_from_slice(&candidates);
+        let verify_input =
+            Tensor::from_vec(verify_inputs.clone(), (d + 1,), &self.device)?;
+        let verify_seqs = vec![SeqSlice {
+            new_tokens: d + 1,
+            kv_offset: state.kv_len,
+            block_table: &state.target_blocks,
+        }];
+        let verify_step = BatchStep {
+            input_ids: &verify_input,
+            seqs: &verify_seqs,
+        };
+        let (target_logits_all, fused_h_verify) = self.target.forward_all_with_hidden_states(
+            &verify_step,
+            &self.target_pages,
+            &self.tap_layers,
+        )?; // logits: [D+1, vocab], fused: [D+1, 3*hidden]
+
+        // Pull all target argmaxes onto host in one sync.
+        let target_logits_cpu = target_logits_all
+            .to_dtype(DType::F32)?
+            .to_device(&Device::Cpu)?;
+        let flat: Vec<f32> = target_logits_cpu.flatten_all()?.to_vec1()?;
+        let vocab = self.vocab_size;
+        let mut target_argmaxes: Vec<u32> = Vec::with_capacity(d + 1);
+        for i in 0..(d + 1) {
+            let row = &flat[i * vocab..(i + 1) * vocab];
+            target_argmaxes.push(argmax_slice_f32(row));
+        }
+
+        // ---- Phase 3: accept ----
+        let mut accepted = 0usize;
+        for i in 0..d {
+            if candidates[i] == target_argmaxes[i] {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        let bonus = target_argmaxes[accepted];
+
+        // ---- Phase 4: commit + truncate + (maybe phantom step) + re-warm ----
+        let mut committed: Vec<u32> = Vec::with_capacity(accepted + 1);
+        committed.extend_from_slice(&candidates[..accepted]);
+        committed.push(bonus);
+
+        let kv_len_before = state.kv_len;
+
+        // Chain wrote head_kv rows at positions
+        //   kv_len_before + i  for i in 0..d-1
+        // each corresponding to embed(candidates[i]) (chain step i used
+        // prev_token = candidates[i], which scatters its K/V at that
+        // position).
+        //
+        // For the next decode at position kv_len_before+accepted+1 to
+        // attend correctly, head_kv must cover positions
+        //   0..kv_len_before+accepted
+        // i.e. we want exactly `accepted` chain rows kept from the d-1
+        // we wrote. Truncate to kv_len_before + min(accepted, d-1).
+        // The remaining row (when accepted == d) is added below as a
+        // "phantom" forward.
+        let chain_rows_to_keep = accepted.min(d - 1);
+        state
+            .draft_kv
+            .truncate_to(kv_len_before + chain_rows_to_keep)
+            .context("truncate draft KV after verify")?;
+
+        // If accepted == d (all candidates accepted), the head still
+        // needs a row at position `kv_len_before + d - 1` because
+        // candidates[d-1] (= chain step d-2's output) is now committed
+        // but the head never processed embed(candidates[d-1]) as input
+        // (chain only ran d-1 steps; chain step d-1 would have done it).
+        // Run that "phantom" forward now so head_kv stays aligned with
+        // the committed prefix.
+        if accepted == d {
+            let phantom_h_in = h_outs
+                .last()
+                .ok_or_else(|| anyhow!("phantom step needs h_outs[-1] but chain produced none"))?
+                .unsqueeze(0)?; // [1, hidden]
+            let phantom_tok = candidates[d - 1];
+            let phantom_t = Tensor::from_vec(vec![phantom_tok], (1,), &self.device)?;
+            let phantom_e = self
+                .target
+                .embed_tokens(&phantom_t)?
+                .to_dtype(self.head.dtype)?; // [1, hidden]
+            let past = state.draft_kv.assemble()?;
+            let past_ref = past.as_ref().map(|(k, v)| (k, v));
+            let pos_offset_phantom = state.draft_kv.len(); // = kv_len_before + d - 1
+            let (_lg, _h_out_p, k_new_p, v_new_p) = self.head.forward_step_cached(
+                &phantom_h_in,
+                &phantom_e,
+                past_ref,
+                pos_offset_phantom,
+            )?;
+            state.draft_kv.append(k_new_p, v_new_p)?;
+        }
+
+        state.kv_len = kv_len_before + accepted + 1;
+        state.tokens.extend(&committed);
+        state.last_token = bonus;
+
+        // Re-warm head: feed (target_fused at verify position `accepted`,
+        // embed(bonus)) at the next free head position, so the head's
+        // recurrent state aligns with the committed-from-target
+        // sequence rather than the rejected chain. This costs 1 head
+        // forward per round but ensures next round's chain uses a
+        // fresh, target-conditioned hidden state. Mirrors SGLang's
+        // forward_draft_extend_after_decode.
+        let fused_for_bonus = fused_h_verify
+            .i(accepted)?
+            .unsqueeze(0)?
+            .contiguous()?; // [1, 3*hidden]
+        let bonus_t = Tensor::from_vec(vec![bonus], (1,), &self.device)?;
+        let bonus_e = self
+            .target
+            .embed_tokens(&bonus_t)?
+            .to_dtype(self.head.dtype)?; // [1, hidden]
+        let past_after_truncate = state.draft_kv.assemble()?;
+        let past_kv_ref = past_after_truncate.as_ref().map(|(k, v)| (k, v));
+        let pos_offset_rewarm = state.draft_kv.len();
+        let (rewarm_logits, h_out_bonus, k_new_b, v_new_b) = self.head.forward_step_cached(
+            &fused_for_bonus,
+            &bonus_e,
+            past_kv_ref,
+            pos_offset_rewarm,
+        )?;
+        state.draft_kv.append(k_new_b, v_new_b)?;
+        // After re-warm, draft_kv.len() == state.kv_len. Sanity-check
+        // in debug builds; relax in release to avoid the `Tensor`
+        // dim() round-trip.
+        debug_assert_eq!(state.draft_kv.len(), state.kv_len);
+        state.last_h_head = h_out_bonus.squeeze(0)?.contiguous()?;
+        // Capture head's argmax at the re-warm position = candidates[0]
+        // for the next round. SGLang's `topk_index` analogue.
+        let rewarm_logits_row = rewarm_logits.i(0)?;
+        let rewarm_draft_id = argmax_u32_from_logits(&rewarm_logits_row)
+            .context("greedy argmax for head_prediction at re-warm")?;
+        state.head_prediction = self.head.draft_to_target(&[rewarm_draft_id])?[0];
+
+        let stop = !eos_ids.is_empty()
+            && committed.iter().any(|t| eos_ids.contains(t));
+        Ok(Eagle3RoundOutcome {
+            committed_tokens: committed,
+            accepted,
+            stop,
+            draft_candidates: candidates,
+            target_argmaxes,
+        })
+    }
+
+    /// Free target pages. Head KV is implicitly dropped with the
+    /// `Eagle3State` value.
+    pub fn free(&self, state: Eagle3State) {
+        self.target_pages.free_pages(state.target_blocks);
+    }
+}
+
+fn ensure_capacity(
+    pages: &Arc<PagedKvCache>,
+    block_table: &mut Vec<u32>,
+    pages_needed: usize,
+) -> Result<()> {
+    if block_table.len() >= pages_needed {
+        return Ok(());
+    }
+    let extra = pages_needed - block_table.len();
+    let new = pages.alloc(extra).context("alloc extra pages")?;
+    block_table.extend(new);
+    Ok(())
+}
+
+fn argmax_u32_from_logits(t: &Tensor) -> Result<u32> {
+    // t: [draft_vocab] in head dtype. Materialise once on host.
+    let v: Vec<f32> = t.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.to_vec1()?;
+    Ok(argmax_slice_f32(&v))
+}
+
+fn argmax_slice_f32(v: &[f32]) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, x) in v.iter().enumerate() {
+        if *x > best_v {
+            best_v = *x;
+            best_i = i as u32;
+        }
+    }
+    best_i
 }
 
 #[cfg(test)]
