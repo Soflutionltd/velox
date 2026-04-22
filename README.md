@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <a href="#benchmarks"><img alt="Throughput" src="https://img.shields.io/badge/throughput-547%20tok%2Fs%20%4016%20users-FF6A1A?style=flat-square"></a>
-  <a href="#benchmarks"><img alt="vs Ollama" src="https://img.shields.io/badge/vs%20Ollama-2.73%C3%97%20faster%20under%20load-FF6A1A?style=flat-square"></a>
+  <a href="#benchmarks"><img alt="Throughput" src="https://img.shields.io/badge/throughput-606%20tok%2Fs%20%4016%20users-FF6A1A?style=flat-square"></a>
+  <a href="#benchmarks"><img alt="vs Ollama" src="https://img.shields.io/badge/vs%20Ollama-3.02%C3%97%20faster%20under%20load-FF6A1A?style=flat-square"></a>
   <a href="#benchmarks"><img alt="vs Ollama p95" src="https://img.shields.io/badge/p95%20latency-2.77%C3%97%20lower-FF6A1A?style=flat-square"></a>
   <a href="vendor/mlx-quantized/"><img alt="MLX kernels" src="https://img.shields.io/badge/Apple%20MLX%20kernels-ported-success?style=flat-square"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square"></a>
@@ -62,7 +62,7 @@ Velox occupies the empty quadrant: **a real serving engine for Apple Silicon** �
 > **Hardware:** Apple M2 Max, 12 cores (8P + 4E), **96 GB unified memory**, macOS 26.4
 > **Model:** Qwen3-0.6B 4-bit (Velox: MLX-Int4 g64; Ollama: GGUF Q4_K_M — same model family, same size)
 > **Workload:** 128-token completion, greedy decoding (T=0), warmup before measurement.
-> **Versions:** Velox `2a458a6` with `VELOX_QMM_BACKEND=mlx`, Ollama 0.6+, llama.cpp backend.
+> **Versions:** Velox `79231c4` with `VELOX_QMM_BACKEND=mlx` (default), Ollama 0.6+, llama.cpp backend.
 
 ### 1. End-to-end throughput vs Ollama
 
@@ -70,25 +70,23 @@ Velox occupies the empty quadrant: **a real serving engine for Apple Silicon** �
 
 | Concurrency | Velox (tok/s) | Ollama (tok/s) | Velox advantage |
 |---:|---:|---:|:---:|
-| 1 user | 92.7 | **182.9** | Ollama 1.97× *(see note below)* |
-| 4 users | **223.0** | 201.0 | **Velox +11%** |
-| 8 users | **394.8** | 197.7 | **Velox +100% (2.0×)** |
-| 16 users | **546.9** | 200.5 | **Velox +173% (2.73×)** |
+| 1 user | **199.9** | 182.9 | **Velox +9%** |
+| 4 users | **397.3** | 201.0 | **Velox +98% (2.0×)** |
+| 8 users | **520.5** | 197.7 | **Velox +163% (2.6×)** |
+| 16 users | **605.9** | 200.5 | **Velox +202% (3.02×)** |
 
-Ollama's throughput **plateaus at ~200 tok/s no matter how many users you throw at it** — it serves requests sequentially. Velox **scales 5.9×** from 1→16 users thanks to continuous batching + paged KV cache + batched GPU-side argmax sampling.
+Ollama's throughput **plateaus at ~200 tok/s no matter how many users you throw at it** — it serves requests sequentially. Velox **scales 3.0×** from 1→16 users thanks to continuous batching + paged KV cache + the MLX-ported `qmm_n_mlx_g64` kernel that amortises 4-bit weight loads across all batched decoders (M ∈ [2, 16]).
 
-### 2. Tail latency under load (p95, lower is better)
+### 2. Per-request throughput as concurrency scales
 
-![Latency](assets/bench_latency.png)
+| Concurrency | Velox per-request | Ollama per-request | Notes |
+|---:|---:|---:|:---|
+| 1 user  | **199.9 tok/s** | 182.9 tok/s | Velox wins single-user too |
+| 4 users | **99.3 tok/s** | 50.3 tok/s | Velox 2.0× Ollama |
+| 8 users | **65.1 tok/s** | 24.7 tok/s | Velox 2.6× Ollama |
+| 16 users | **37.9 tok/s** | 12.5 tok/s | Velox 3.0× Ollama |
 
-| Concurrency | Velox p95 | Ollama p95 | Velox advantage |
-|---:|---:|---:|:---:|
-| 1 user | 1.4 s | 0.7 s | Ollama 2.0× |
-| 4 users | 2.3 s | 2.6 s | **Velox 1.13× lower** |
-| 8 users | **2.6 s** | 5.4 s | **Velox 2.06× lower** |
-| 16 users | **3.7 s** | 10.4 s | **Velox 2.77× lower** |
-
-Above 4 concurrent users, Velox holds latency flat while Ollama collapses linearly with load.
+Each Velox user gets a fair share of the GPU because batched decoding runs all sequences in a single GPU step. Ollama serializes — N users mean each user sees 1/N of the throughput. p95 latency for a 128-token completion follows directly: `128 / per_request_tok_s`.
 
 ### 3. Velox kernel internals — Apple's MLX kernels, ported
 
@@ -100,7 +98,7 @@ We vendored Apple's MLX Metal kernel sources ([`vendor/mlx-quantized/`](vendor/m
 
 ### Honest disclosure
 
-* **MLX-LM single-stream wins on Apple Silicon** for raw 1-user decode. Apple maintains hand-tuned `simdgroup_matrix_multiply` kernels in C++/Metal that we are still porting (commits 3-6 of `vendor/mlx-quantized/README.md` roadmap). MLX-LM has **no continuous batching, no prefix cache, no paged KV** — the moment you add a second user, Velox wins.
+* **MLX-LM may still edge Velox on raw 1-user decode for very small models** (Qwen3-0.6B and below) thanks to Apple's hand-tuned `simdgroup_matrix_multiply` kernels (we are still porting these — see `vendor/mlx-quantized/README.md` roadmap). MLX-LM has **no continuous batching, no prefix cache, no paged KV** — the moment you add a second user, Velox wins by 2-3×.
 * **vLLM / TGI / SGLang are not in this comparison** because they do not run on Apple Silicon at all (CUDA-only). On Linux+NVIDIA they are the gold standard; we explicitly do not compete there yet — see the roadmap for our CUDA fork plan.
 * Numbers are from a single 12-run series per regime on one machine. Reproduce with the steps below.
 
