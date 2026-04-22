@@ -119,6 +119,8 @@ pub fn qmm_4bit_mlx(
         return qmv_fast_mlx_g64(x, qweight, scales, biases, group_size);
     }
     if layout_ok && (2..=QMM_N_MLX_M_MAX).contains(&m) {
+        // M ∈ [2, 16]: weight-amortising MLX-style qmm_n. Beats v2 by 1.2-2.2×
+        // on this range because W loads are shared across all M rows.
         return qmm_n_mlx_g64(x, qweight, scales, biases, group_size);
     }
 

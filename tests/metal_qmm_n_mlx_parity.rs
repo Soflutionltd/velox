@@ -144,6 +144,24 @@ fn qmm_n_mlx_parity_bf16_m8_max() {
 }
 
 #[test]
+fn qmm_n_mlx_parity_bf16_m12_concurrent() {
+    // 12 concurrent decode users — typical mid-load multi-stream batch.
+    run_parity(DType::BF16, 12, 1024, 1024, 0xcccc);
+}
+
+#[test]
+fn qmm_n_mlx_parity_bf16_m16_max_concurrent() {
+    // 16 concurrent decode users — saturates the kernel's M cap.
+    run_parity(DType::BF16, 16, 1024, 1024, 0x1010);
+}
+
+#[test]
+fn qmm_n_mlx_parity_f16_m16_qwen3_o_proj() {
+    // Qwen3-0.6B o_proj shape under 16-stream load.
+    run_parity(DType::F16, 16, 1024, 1024, 0xface);
+}
+
+#[test]
 fn qmm_n_mlx_parity_f16_m3_llama_up() {
     // Llama-3.2-3B intermediate=8192, hidden=3072.
     run_parity(DType::F16, 3, 8192, 3072, 0xfade);

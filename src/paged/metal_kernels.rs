@@ -1297,7 +1297,7 @@ kernel void NAME(                                                               
     constexpr uint values_per_thread    = 16u;                                     \
     constexpr uint block_size           = 512u;                                    \
     constexpr uint scale_step           = 4u;                                      \
-    constexpr uint QMMN_M_MAX           = 8u;                                      \
+    constexpr uint QMMN_M_MAX           = 16u;                                     \
                                                                                    \
     const uint in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;         \
     const uint in_vec_size_g = in_vec_size / 64u;                                  \
@@ -1315,7 +1315,10 @@ kernel void NAME(                                                               
     device const T *xp_base = x + simd_lid * values_per_thread;                    \
     device       T *yp_base = y + out_row;                                         \
                                                                                    \
-    /* Persistent accumulators: result[m][row].  QMMN_M_MAX=8 → 32 floats. */      \
+    /* Persistent accumulators: result[m][row].  QMMN_M_MAX=16 → 64 floats/thread.\
+       At 64 threads/TG that's 16 KiB of register pressure; Apple GPUs have a    \
+       64 KiB register file shared per execution unit so we still get occupancy=2,\
+       which keeps the K-loop latency hidden. */                                  \
     float result[QMMN_M_MAX][results_per_simdgroup];                               \
     for (uint m = 0u; m < QMMN_M_MAX; m++) {                                       \
         for (uint r = 0u; r < results_per_simdgroup; r++) {                        \
@@ -4146,7 +4149,7 @@ pub fn qmv_fast_mlx_g64(
 }
 
 /// Maximum M supported by `qmm_n_mlx_g64` (= M_MAX in the MSL kernel).
-pub(crate) const QMM_N_MLX_M_MAX: usize = 8;
+pub(crate) const QMM_N_MLX_M_MAX: usize = 16;
 
 /// MLX-style M-extended qmv for batched int4 matmul, M ∈ [2, 8].
 ///

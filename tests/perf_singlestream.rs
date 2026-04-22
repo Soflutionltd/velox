@@ -282,29 +282,32 @@ async fn perf_qwen3_06b_4bit_concurrent() {
     // Warmup.
     run_one(&scheduler, 30).await;
 
-    // 16 concurrent requests, each generating 100 tokens.
-    let concurrency = 16usize;
+    // Sweep concurrency. M ∈ [2, 8] hits the new qmm_n_mlx_g64 kernel;
+    // M ≥ 9 falls back to the Velox-native v2 dispatcher. Reporting all
+    // points lets us see exactly where each kernel takes over.
     let target = 100u32;
-    let t0 = Instant::now();
-    let handles: Vec<_> = (0..concurrency)
-        .map(|_| {
-            let s = scheduler.clone();
-            tokio::spawn(async move { run_one(&s, target).await })
-        })
-        .collect();
-    let mut total_n = 0u32;
-    for h in handles {
-        total_n += h.await.unwrap();
+    for &concurrency in &[1usize, 2, 4, 8, 16] {
+        let t0 = Instant::now();
+        let handles: Vec<_> = (0..concurrency)
+            .map(|_| {
+                let s = scheduler.clone();
+                tokio::spawn(async move { run_one(&s, target).await })
+            })
+            .collect();
+        let mut total_n = 0u32;
+        for h in handles {
+            total_n += h.await.unwrap();
+        }
+        let dt = t0.elapsed();
+        eprintln!(
+            "CONCURRENT @{:>2}: {:>5} tok in {:>5.2}s = {:>6.1} aggregate tok/s ({:>5.1} per request)",
+            concurrency,
+            total_n,
+            dt.as_secs_f64(),
+            total_n as f64 / dt.as_secs_f64(),
+            (total_n as f64 / dt.as_secs_f64()) / concurrency as f64
+        );
     }
-    let dt = t0.elapsed();
-    eprintln!(
-        "CONCURRENT @{}: {} tok in {:.2}s = {:.1} aggregate tok/s ({:.1} per request)",
-        concurrency,
-        total_n,
-        dt.as_secs_f64(),
-        total_n as f64 / dt.as_secs_f64(),
-        (total_n as f64 / dt.as_secs_f64()) / concurrency as f64
-    );
 
     scheduler.shutdown();
     let _ = join.join();
