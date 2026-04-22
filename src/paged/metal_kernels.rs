@@ -1250,6 +1250,145 @@ MLX_QMV_FAST_4BIT_G64(qmv_fast_mlx_g64_f16,  half)
 MLX_QMV_FAST_4BIT_G64(qmv_fast_mlx_g64_bf16, bfloat)
 
 // =====================================================================
+//   qmm_n_fast — MLX-style M-extended qmv for small M (2..8)
+//
+// Direct extension of `qmv_fast_mlx_g64` to the M>1 case.  Instead of
+// dispatching M separate qmv kernels (M× weight reads), one threadgroup
+// keeps M*4 accumulators per thread and amortises the W loads across
+// all M rows.
+//
+// Why this beats `qmm_4bit_v2` for M ∈ [2, 8]:
+//   * V2 tiles BN=64 outputs but loads X through threadgroup memory,
+//     which adds a barrier per K block.  Here X stays in registers,
+//     no barrier, no shared-memory traffic.
+//   * V2 runs 1 thread per output cell.  We run 1 thread per
+//     (output_tile=4 rows, all M).  W is shared across M, scales/biases
+//     too.  Net: ~M× less W bandwidth than running M qmv_fast in series.
+//
+// Layout & eligibility (= same as `qmv_fast_mlx_g64`):
+//   * group_size = 64
+//   * K % 512 == 0
+//   * N % 8   == 0
+//   * 2 ≤ M ≤ 8 (M passed as constant uint at dispatch time)
+//   * dtype ∈ {f32, f16, bf16}
+//
+// Grid:   (1, N / 8, 1)
+// Threads/TG: 64       (2 simdgroups of 32, same as qmv_fast)
+// =====================================================================
+#define MLX_QMM_N_FAST_4BIT_G64(NAME, T)                                          \
+kernel void NAME(                                                                  \
+    device const uint   *qweight        [[buffer(0)]],                             \
+    device const T      *scales         [[buffer(1)]],                             \
+    device const T      *biases         [[buffer(2)]],                             \
+    device const T      *x              [[buffer(3)]],                             \
+    device       T      *y              [[buffer(4)]],                             \
+    constant uint &in_vec_size          [[buffer(5)]],                             \
+    constant uint &out_vec_size         [[buffer(6)]],                             \
+    constant uint &m_rows               [[buffer(7)]],                             \
+    uint3 tid                           [[threadgroup_position_in_grid]],          \
+    uint  simd_gid                      [[simdgroup_index_in_threadgroup]],        \
+    uint  simd_lid                      [[thread_index_in_simdgroup]]              \
+) {                                                                                \
+    constexpr uint pack_factor          = 8u;                                      \
+    constexpr uint bytes_per_pack       = 4u;                                      \
+    constexpr uint packs_per_thread     = 2u;                                      \
+    constexpr uint num_simdgroups       = 2u;                                      \
+    constexpr uint results_per_simdgroup= 4u;                                      \
+    constexpr uint values_per_thread    = 16u;                                     \
+    constexpr uint block_size           = 512u;                                    \
+    constexpr uint scale_step           = 4u;                                      \
+    constexpr uint QMMN_M_MAX           = 8u;                                      \
+                                                                                   \
+    const uint in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;         \
+    const uint in_vec_size_g = in_vec_size / 64u;                                  \
+    const uint out_row = tid.y * (num_simdgroups * results_per_simdgroup)          \
+                       + simd_gid * results_per_simdgroup;                         \
+    if (out_row + results_per_simdgroup > out_vec_size) { return; }                \
+                                                                                   \
+    device const uint8_t *ws_base = (device const uint8_t*)qweight                 \
+                                  + out_row * in_vec_size_w                        \
+                                  + simd_lid * packs_per_thread * bytes_per_pack;  \
+    device const T *sl_base = scales + out_row * in_vec_size_g                     \
+                                     + simd_lid / scale_step;                      \
+    device const T *bl_base = biases + out_row * in_vec_size_g                     \
+                                     + simd_lid / scale_step;                      \
+    device const T *xp_base = x + simd_lid * values_per_thread;                    \
+    device       T *yp_base = y + out_row;                                         \
+                                                                                   \
+    /* Persistent accumulators: result[m][row].  QMMN_M_MAX=8 → 32 floats. */      \
+    float result[QMMN_M_MAX][results_per_simdgroup];                               \
+    for (uint m = 0u; m < QMMN_M_MAX; m++) {                                       \
+        for (uint r = 0u; r < results_per_simdgroup; r++) {                        \
+            result[m][r] = 0.f;                                                    \
+        }                                                                          \
+    }                                                                              \
+                                                                                   \
+    device const uint8_t *ws = ws_base;                                            \
+    device const T *sl = sl_base;                                                  \
+    device const T *bl = bl_base;                                                  \
+                                                                                   \
+    for (uint k = 0u; k < in_vec_size; k += block_size) {                          \
+        /* Load W for all 4 rows in this tile + s/b once per K block. */           \
+        ushort w_cache[results_per_simdgroup][values_per_thread / 4u];             \
+        float  s_cache[results_per_simdgroup];                                     \
+        float  b_cache[results_per_simdgroup];                                     \
+        for (uint row = 0u; row < results_per_simdgroup; row++) {                  \
+            device const ushort *wrow =                                            \
+                (device const ushort*)(ws + row * in_vec_size_w);                  \
+            for (uint i = 0u; i < (values_per_thread / 4u); i++) {                 \
+                w_cache[row][i] = wrow[i];                                         \
+            }                                                                      \
+            s_cache[row] = (float)sl[row * in_vec_size_g];                         \
+            b_cache[row] = (float)bl[row * in_vec_size_g];                         \
+        }                                                                          \
+        /* Stream M rows of X through the cached W. */                             \
+        for (uint m = 0u; m < m_rows; m++) {                                       \
+            device const T *xp = xp_base + m * in_vec_size + k;                    \
+            float x_thread[values_per_thread];                                     \
+            float xs = 0.f;                                                        \
+            for (uint i = 0u; i < values_per_thread; i += 4u) {                    \
+                float v0 = (float)xp[i+0];                                         \
+                float v1 = (float)xp[i+1];                                         \
+                float v2 = (float)xp[i+2];                                         \
+                float v3 = (float)xp[i+3];                                         \
+                xs += v0 + v1 + v2 + v3;                                           \
+                x_thread[i+0] = v0;                                                \
+                x_thread[i+1] = v1 * (1.f/16.f);                                   \
+                x_thread[i+2] = v2 * (1.f/256.f);                                  \
+                x_thread[i+3] = v3 * (1.f/4096.f);                                 \
+            }                                                                      \
+            for (uint row = 0u; row < results_per_simdgroup; row++) {              \
+                float accum = 0.f;                                                 \
+                for (uint i = 0u; i < (values_per_thread / 4u); i++) {             \
+                    ushort w = w_cache[row][i];                                    \
+                    accum += x_thread[4u*i + 0u] * (float)(w & 0x000fu)            \
+                           + x_thread[4u*i + 1u] * (float)(w & 0x00f0u)            \
+                           + x_thread[4u*i + 2u] * (float)(w & 0x0f00u)            \
+                           + x_thread[4u*i + 3u] * (float)(w & 0xf000u);           \
+                }                                                                  \
+                result[m][row] += s_cache[row] * accum + b_cache[row] * xs;        \
+            }                                                                      \
+        }                                                                          \
+        ws += block_size * bytes_per_pack / pack_factor;                           \
+        sl += block_size / 64u;                                                    \
+        bl += block_size / 64u;                                                    \
+    }                                                                              \
+                                                                                   \
+    for (uint m = 0u; m < m_rows; m++) {                                           \
+        for (uint row = 0u; row < results_per_simdgroup; row++) {                  \
+            float r = simd_sum(result[m][row]);                                    \
+            if (simd_lid == 0u) {                                                  \
+                yp_base[m * out_vec_size + row] = (T)r;                            \
+            }                                                                      \
+        }                                                                          \
+    }                                                                              \
+}
+
+MLX_QMM_N_FAST_4BIT_G64(qmm_n_mlx_g64_f32,  float)
+MLX_QMM_N_FAST_4BIT_G64(qmm_n_mlx_g64_f16,  half)
+MLX_QMM_N_FAST_4BIT_G64(qmm_n_mlx_g64_bf16, bfloat)
+
+// =====================================================================
 //   fused_rmsnorm_qmv_fast — RMSNorm + qmv fused in a single dispatch
 //
 // Building block kernel for the fused-decode roadmap.  Replaces the
@@ -3842,6 +3981,15 @@ fn qmv_fast_mlx_g64_kernel_name(dtype: DType) -> AnyResult<&'static str> {
     })
 }
 
+fn qmm_n_mlx_g64_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "qmm_n_mlx_g64_f32",
+        DType::F16 => "qmm_n_mlx_g64_f16",
+        DType::BF16 => "qmm_n_mlx_g64_bf16",
+        other => bail!("qmm_n_mlx_g64: unsupported activation dtype {other:?}"),
+    })
+}
+
 /// Fused RMSNorm + qmv_fast (bits=4, group_size=64) kernel name lookup.
 fn fused_rmsnorm_qmv_fast_g64_kernel_name(dtype: DType) -> AnyResult<&'static str> {
     Ok(match dtype {
@@ -3981,6 +4129,138 @@ pub fn qmv_fast_mlx_g64(
         encoder.set_bytes(6, &n_u);
 
         // Grid: (1, N/8, 1) TGs of 64 threads each (2 simdgroups × 32).
+        let tg_count = MTLSize {
+            width: 1,
+            height: n / QMV_FAST_MLX_ROWS_PER_TG,
+            depth: 1,
+        };
+        let threads_per_tg = MTLSize {
+            width: 64,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(tg_count, threads_per_tg);
+        drop(encoder);
+    }
+    Ok(out)
+}
+
+/// Maximum M supported by `qmm_n_mlx_g64` (= M_MAX in the MSL kernel).
+pub(crate) const QMM_N_MLX_M_MAX: usize = 8;
+
+/// MLX-style M-extended qmv for batched int4 matmul, M ∈ [2, 8].
+///
+/// Same eligibility as `qmv_fast_mlx_g64` but generalised to small batch
+/// dimensions: one threadgroup keeps M*4 register accumulators per
+/// thread, so weights are loaded once and reused across all M rows.
+/// At M=3 (Eagle3 D=2 verify) this is ~3× less W bandwidth than running
+/// three separate `qmv_fast` dispatches.
+///
+/// Layout requirements:
+///   * 2 ≤ M ≤ 8
+///   * group_size = 64
+///   * K % 512 == 0
+///   * N % 8   == 0
+///   * dtype ∈ {f32, f16, bf16}; X / scales / biases match
+///
+/// Buffers:
+///   0: qweight  [N, K/8] U32
+///   1: scales   [N, K/64]
+///   2: biases   [N, K/64]
+///   3: x        [M, K]
+///   4: y        [M, N]
+///   5: K (uint)
+///   6: N (uint)
+///   7: M (uint)
+pub fn qmm_n_mlx_g64(
+    x: &Tensor,
+    qweight: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    group_size: usize,
+) -> AnyResult<Tensor> {
+    let device = x.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("qmm_n_mlx_g64 requires Metal device"),
+    };
+    let (m, k) = x.dims2()?;
+    let (n, _k_packed) = qweight.dims2()?;
+    if !(2..=QMM_N_MLX_M_MAX).contains(&m) {
+        bail!(
+            "qmm_n_mlx_g64 requires 2 ≤ M ≤ {QMM_N_MLX_M_MAX}, got M={m}"
+        );
+    }
+    if group_size != QMV_FAST_MLX_GROUP {
+        bail!("qmm_n_mlx_g64 requires group_size={QMV_FAST_MLX_GROUP}, got {group_size}");
+    }
+    if k % QMV_FAST_MLX_BLOCK_K != 0 {
+        bail!("qmm_n_mlx_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}");
+    }
+    if n % QMV_FAST_MLX_ROWS_PER_TG != 0 {
+        bail!("qmm_n_mlx_g64 requires N % {QMV_FAST_MLX_ROWS_PER_TG} == 0, got N={n}");
+    }
+
+    let dtype = x.dtype();
+    // SAFETY: every (m, n) cell is written by the kernel (the simd_lid==0
+    // lane of the simdgroup that owns rows [out_row, out_row+4)).
+    let out = unsafe { Tensor::empty((m, n), dtype, &device)? };
+    let fn_name = qmm_n_mlx_g64_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let elem_bytes = dtype.size_in_bytes();
+
+    let k_u = k as u32;
+    let n_u = n as u32;
+    let m_u = m as u32;
+
+    {
+        let (x_st, x_l) = x.storage_and_layout();
+        let x_st = match &*x_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("X not metal"),
+        };
+        let (qw_st, qw_l) = qweight.storage_and_layout();
+        let qw_st = match &*qw_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("qweight not metal"),
+        };
+        let (sc_st, sc_l) = scales.storage_and_layout();
+        let sc_st = match &*sc_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("scales not metal"),
+        };
+        let (bi_st, bi_l) = biases.storage_and_layout();
+        let bi_st = match &*bi_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("biases not metal"),
+        };
+        let (out_st, out_l) = out.storage_and_layout();
+        let out_st = match &*out_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("out not metal"),
+        };
+
+        let x_off = x_l.start_offset() * elem_bytes;
+        let qw_off = qw_l.start_offset() * 4;
+        let sc_off = sc_l.start_offset() * elem_bytes;
+        let bi_off = bi_l.start_offset() * elem_bytes;
+        let out_off = out_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("qmm_n_mlx_g64 encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("qmm_n_mlx_g64");
+        encoder.set_label("velox.paged.qmm_n_mlx_g64");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(qw_st.buffer()), qw_off);
+        encoder.set_buffer(1, Some(sc_st.buffer()), sc_off);
+        encoder.set_buffer(2, Some(bi_st.buffer()), bi_off);
+        encoder.set_buffer(3, Some(x_st.buffer()), x_off);
+        encoder.set_buffer(4, Some(out_st.buffer()), out_off);
+        encoder.set_bytes(5, &k_u);
+        encoder.set_bytes(6, &n_u);
+        encoder.set_bytes(7, &m_u);
+
         let tg_count = MTLSize {
             width: 1,
             height: n / QMV_FAST_MLX_ROWS_PER_TG,

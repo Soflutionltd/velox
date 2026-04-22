@@ -39,20 +39,27 @@ use candle_core::Tensor;
 /// Which quantized-matmul backend the runtime selects.
 ///
 /// Read from `VELOX_QMM_BACKEND` (case-insensitive). Defaults to
-/// [`Backend::Velox`] until ported MLX kernels reach parity coverage of
-/// the full eligibility set.
+/// [`Backend::Mlx`] since `qmv_fast` (M=1) and `qmm_n` (M∈[2,8]) ported
+/// kernels are now landed and consistently outperform the Velox-native
+/// dispatcher (measured +73% on Llama-3.2-3B-4bit single-stream decode,
+/// +50% on Eagle3 D=2 chain — see `tests/eagle3_vs_target_bench.rs`).
+/// Set `VELOX_QMM_BACKEND=velox` to force the legacy path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     /// Velox-native kernels (`qmm_4bit` naive + `qmm_4bit_v2` shared-X).
+    /// Kept compiled and reachable as a fallback for shapes not yet
+    /// covered by the MLX port (M ≥ 9, group_size != 64, with bias).
     Velox,
-    /// MLX-ported kernels — opt-in. Falls back to Velox when a given
-    /// shape has no ported kernel yet.
+    /// MLX-ported kernels — default. Falls back to Velox when a given
+    /// shape has no ported kernel yet, so the env switch is safe to
+    /// flip in either direction at any time.
     Mlx,
 }
 
 impl Backend {
-    /// Resolve the active backend from env. Unknown values silently fall
-    /// back to [`Backend::Velox`] so a typo never breaks production.
+    /// Resolve the active backend from env. Unknown values silently
+    /// keep the [`Backend::Mlx`] default so a typo never accidentally
+    /// downgrades to the slower legacy path.
     pub fn from_env() -> Self {
         match std::env::var("VELOX_QMM_BACKEND")
             .ok()
@@ -60,8 +67,8 @@ impl Backend {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("mlx") => Backend::Mlx,
-            _ => Backend::Velox,
+            Some("velox") => Backend::Velox,
+            _ => Backend::Mlx,
         }
     }
 }
@@ -78,11 +85,12 @@ impl Backend {
 ///
 /// | Shape                                          | Kernel                |
 /// |------------------------------------------------|-----------------------|
-/// | M=1, gs=64, K%512==0, N%8==0, no bias          | `qmv_fast_mlx_g64`    |
+/// | M=1,  gs=64, K%512==0, N%8==0, no bias         | `qmv_fast_mlx_g64`    |
+/// | M∈[2,8], gs=64, K%512==0, N%8==0, no bias      | `qmm_n_mlx_g64`       |
 ///
 /// ## Not yet ported (falls back)
 ///
-/// * M ≥ 2 (decode multi-stream, prefill)          → port `qmm_n` next
+/// * M ≥ 9 (large prefill / wide batch)            → port `qmm_t` (BlockMMA)
 /// * group_size != 64                              → unroll the template
 /// * bias additive vector                          → fold into post-pass
 #[cfg(all(target_os = "macos", feature = "candle-metal"))]
@@ -95,19 +103,23 @@ pub fn qmm_4bit_mlx(
     group_size: usize,
 ) -> AnyResult<Tensor> {
     use crate::paged::metal_kernels::{
-        qmv_fast_mlx_g64, QMV_FAST_MLX_BLOCK_K, QMV_FAST_MLX_GROUP, QMV_FAST_MLX_ROWS_PER_TG,
+        qmm_n_mlx_g64, qmv_fast_mlx_g64, QMM_N_MLX_M_MAX, QMV_FAST_MLX_BLOCK_K,
+        QMV_FAST_MLX_GROUP, QMV_FAST_MLX_ROWS_PER_TG,
     };
 
     let (m, k) = x.dims2()?;
     let (n, _) = qweight.dims2()?;
 
-    if m == 1
-        && bias.is_none()
+    let layout_ok = bias.is_none()
         && group_size == QMV_FAST_MLX_GROUP
         && k % QMV_FAST_MLX_BLOCK_K == 0
-        && n % QMV_FAST_MLX_ROWS_PER_TG == 0
-    {
+        && n % QMV_FAST_MLX_ROWS_PER_TG == 0;
+
+    if layout_ok && m == 1 {
         return qmv_fast_mlx_g64(x, qweight, scales, biases, group_size);
+    }
+    if layout_ok && (2..=QMM_N_MLX_M_MAX).contains(&m) {
+        return qmm_n_mlx_g64(x, qweight, scales, biases, group_size);
     }
 
     bail!("mlx backend: no ported kernel covers this shape yet (M={m} N={n} K={k} gs={group_size} bias={})", bias.is_some())
@@ -133,9 +145,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_default_is_velox() {
+    fn backend_default_is_mlx() {
         std::env::remove_var("VELOX_QMM_BACKEND");
+        assert_eq!(Backend::from_env(), Backend::Mlx);
+    }
+
+    #[test]
+    fn backend_velox_from_env() {
+        std::env::set_var("VELOX_QMM_BACKEND", "velox");
         assert_eq!(Backend::from_env(), Backend::Velox);
+        std::env::set_var("VELOX_QMM_BACKEND", "VELOX");
+        assert_eq!(Backend::from_env(), Backend::Velox);
+        std::env::remove_var("VELOX_QMM_BACKEND");
     }
 
     #[test]
@@ -148,9 +169,9 @@ mod tests {
     }
 
     #[test]
-    fn backend_unknown_falls_back_to_velox() {
+    fn backend_unknown_keeps_mlx_default() {
         std::env::set_var("VELOX_QMM_BACKEND", "tensorrt");
-        assert_eq!(Backend::from_env(), Backend::Velox);
+        assert_eq!(Backend::from_env(), Backend::Mlx);
         std::env::remove_var("VELOX_QMM_BACKEND");
     }
 }
