@@ -112,7 +112,10 @@ fn eagle3_e2e_runs_and_accepts() {
         922, 264, 16013, 13, 128009, 128006, 78191, 128007, 271,
     ];
     let max_new = 32usize;
-    let draft_k = 4usize;
+    // D=2 found to be the throughput sweet spot at our current acc_0
+    // (~50 %): chain tail rarely accepted, paid for every round.
+    // See `eagle3_vs_target_bench` for the full D∈{2,3,4,5} sweep.
+    let draft_k = 2usize;
     let eos: Vec<u32> = vec![128001, 128008, 128009];
 
     eprintln!("prefill (prompt_len={})…", prompt.len());
