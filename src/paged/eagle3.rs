@@ -822,6 +822,11 @@ pub struct Eagle3State {
     /// training distribution (h_head paired with embed of head's own
     /// next-token prediction, not embed(state.last_token)).
     pub head_prediction: u32,
+    /// Same as `head_prediction` but kept on-device as a `[1]` U32
+    /// tensor. Lets us pass it directly to `embed_tokens` at the start
+    /// of the next round's chain step 0 without a host roundtrip,
+    /// keeping the chain pipelined.
+    pub head_prediction_t: Tensor,
     /// All committed token IDs (prompt + accepted + bonus).
     pub tokens: Vec<u32>,
 }
@@ -932,12 +937,17 @@ impl Eagle3Engine {
         // and feeds it as the chain's first input. See
         // `capture_for_decode` in eagle_worker.py.
         let head_logits_last = head_logits.i(n - 1)?.contiguous()?;
-        let head_draft_id = argmax_u32_from_logits(&head_logits_last)
-            .context("greedy argmax for head_prediction at prefill")?;
-        // head outputs draft-vocab logits; map to target vocab so the
-        // value can be embedded via target.embed_tokens AND compared
-        // against target argmax in the next round.
-        let head_prediction = self.head.draft_to_target(&[head_draft_id])?[0];
+        // GPU-side argmax + d2t lookup to keep the prediction tensor
+        // ready for direct embedding lookup in the next round's chain
+        // step 0, with no host roundtrip beyond this single sync we
+        // need anyway to seed `head_prediction` (host u32).
+        let head_draft_id_t = argmax_u32_gpu(&head_logits_last)
+            .context("argmax_u32_gpu for head_prediction at prefill")?;
+        let head_prediction_t = d2t_lookup_gpu(&head_draft_id_t, &self.head.d2t)
+            .context("d2t_lookup_gpu for head_prediction at prefill")?;
+        let head_prediction = head_prediction_t
+            .to_vec1::<u32>()
+            .context("sync head_prediction host-side")?[0];
 
         let mut tokens = prompt.to_vec();
         tokens.push(first_new_token);
@@ -949,6 +959,7 @@ impl Eagle3Engine {
             last_token: first_new_token,
             last_h_head,
             head_prediction,
+            head_prediction_t,
             tokens,
         })
     }
@@ -981,16 +992,20 @@ impl Eagle3Engine {
         // embed(state.last_token)). This matches the head's TTT training
         // distribution: at training time, the head's recurrent state
         // h_head_t is paired with embed(its own prediction at step t).
-        // Mismatching this (e.g. feeding embed(state.last_token) twice)
-        // breaks per-position acceptance past acc_0.
+        //
+        // **GPU-resident chain**: each step's argmax + d2t lookup runs
+        // on device, and the resulting `[1] U32` token tensor is fed
+        // directly to `embed_tokens` for the next step. NO host sync
+        // happens between steps. This keeps the entire chain inside
+        // one Metal command pipeline, eliminating the ~1-3ms-per-step
+        // GPU flush that the previous host-argmax path forced.
         //
         // We thread `running_kv` through the loop instead of calling
         // draft_kv.assemble() each step: that would re-cat the entire
         // history per step (O(kv_len) extra work × D steps). Here we
         // just `cat` the new K/V row onto the running tensor each
         // iteration (O(1) appends per step in practice).
-        let mut candidates: Vec<u32> = Vec::with_capacity(d);
-        candidates.push(state.head_prediction);
+        let mut chain_candidates_t: Vec<Tensor> = Vec::with_capacity(d - 1);
         let mut h_outs: Vec<Tensor> = Vec::with_capacity(d - 1);
         let initial_past = state.draft_kv.assemble()?; // Option<(K,V)>
         let (mut running_k, mut running_v): (Option<Tensor>, Option<Tensor>) = match initial_past {
@@ -999,13 +1014,12 @@ impl Eagle3Engine {
         };
 
         let mut h_in = state.last_h_head.clone(); // [hidden]
-        let mut prev_token = state.head_prediction;
+        let mut prev_target_id_t: Tensor = state.head_prediction_t.clone(); // GPU [1] U32
         for step_i in 0..(d - 1) {
             let input_h = h_in.unsqueeze(0)?; // [1, hidden]
-            let prev_tok_t = Tensor::from_vec(vec![prev_token], (1,), &self.device)?;
             let input_e = self
                 .target
-                .embed_tokens(&prev_tok_t)?
+                .embed_tokens(&prev_target_id_t)?
                 .to_dtype(self.head.dtype)?; // [1, hidden]
             let pos_offset = state.kv_len + step_i;
             let past_kv = match (&running_k, &running_v) {
@@ -1015,10 +1029,9 @@ impl Eagle3Engine {
             let (logits, h_out, k_new, v_new) =
                 self.head
                     .forward_step_cached(&input_h, &input_e, past_kv, pos_offset)?;
-            // Argmax draft_id then map to target id.
-            let draft_id =
-                argmax_u32_from_logits(&logits.i(0)?)?;
-            let target_id = self.head.draft_to_target(&[draft_id])?[0];
+            // GPU argmax + d2t mapping — no host sync.
+            let draft_id_t = argmax_u32_gpu(&logits.i(0)?)?; // [1] U32
+            let target_id_t = d2t_lookup_gpu(&draft_id_t, &self.head.d2t)?; // [1] U32
 
             // Update running cache (cat onto previous history).
             running_k = Some(match running_k {
@@ -1029,23 +1042,32 @@ impl Eagle3Engine {
                 None => v_new.clone(),
                 Some(prev) => Tensor::cat(&[&prev, &v_new], 1)?.contiguous()?,
             });
-            // Persist the per-step k/v in the engine's truncatable cache.
             state.draft_kv.append(k_new, v_new)?;
 
-            candidates.push(target_id);
+            chain_candidates_t.push(target_id_t.clone());
             h_outs.push(h_out.squeeze(0)?.contiguous()?);
             h_in = h_outs.last().unwrap().clone();
-            prev_token = target_id;
+            prev_target_id_t = target_id_t;
         }
-        debug_assert_eq!(candidates.len(), d);
+        debug_assert_eq!(chain_candidates_t.len(), d - 1);
         debug_assert_eq!(state.draft_kv.len(), state.kv_len + (d - 1));
 
         // ---- Phase 2: verify (1 target forward of D+1 tokens) ----
-        let mut verify_inputs: Vec<u32> = Vec::with_capacity(d + 1);
-        verify_inputs.push(state.last_token);
-        verify_inputs.extend_from_slice(&candidates);
-        let verify_input =
-            Tensor::from_vec(verify_inputs.clone(), (d + 1,), &self.device)?;
+        //
+        // Build verify_input GPU-side: cat([last_token, head_prediction,
+        // chain_candidates...]) — all already on device. This avoids
+        // a CPU->GPU transfer of D+1 u32s and, more importantly, avoids
+        // having to host-sync the chain candidates BEFORE the target
+        // forward (so target verify can encode immediately after the
+        // last chain step in the same command pipeline).
+        let last_token_t = Tensor::from_vec(vec![state.last_token], (1,), &self.device)?;
+        let mut verify_pieces: Vec<&Tensor> = Vec::with_capacity(d + 1);
+        verify_pieces.push(&last_token_t);
+        verify_pieces.push(&state.head_prediction_t);
+        for t in &chain_candidates_t {
+            verify_pieces.push(t);
+        }
+        let verify_input = Tensor::cat(&verify_pieces, 0)?.contiguous()?;
         let verify_seqs = vec![SeqSlice {
             new_tokens: d + 1,
             kv_offset: state.kv_len,
@@ -1061,17 +1083,37 @@ impl Eagle3Engine {
             &self.tap_layers,
         )?; // logits: [D+1, vocab], fused: [D+1, 3*hidden]
 
-        // Pull all target argmaxes onto host in one sync.
-        let target_logits_cpu = target_logits_all
-            .to_dtype(DType::F32)?
-            .to_device(&Device::Cpu)?;
-        let flat: Vec<f32> = target_logits_cpu.flatten_all()?.to_vec1()?;
-        let vocab = self.vocab_size;
-        let mut target_argmaxes: Vec<u32> = Vec::with_capacity(d + 1);
-        for i in 0..(d + 1) {
-            let row = &flat[i * vocab..(i + 1) * vocab];
-            target_argmaxes.push(argmax_slice_f32(row));
-        }
+        // ---- Single sync barrier: target argmaxes + chain candidates ----
+        //
+        // Up to this point, all chain steps + verify forward were
+        // encoded into the GPU pipeline with NO host roundtrip. We
+        // need the candidate tokens host-side to drive the accept
+        // logic, so we sync exactly once: cat target_argmaxes
+        // ([D+1] U32) with chain_candidates ([D-1] U32) into a single
+        // [2D] U32 tensor and pull it back in one transfer.
+        //
+        // The previous implementation transferred the full target
+        // logits ([D+1, target_vocab=128k] BF16 ≈ ~1.5 MB per round)
+        // PLUS forced 4 separate syncs in the chain. The new path
+        // transfers ~32 bytes for the same information.
+        let target_argmaxes_t = target_logits_all
+            .argmax(D::Minus1)?
+            .to_dtype(DType::U32)?; // [D+1] U32
+        let chain_cat = Tensor::cat(
+            &chain_candidates_t.iter().collect::<Vec<_>>(),
+            0,
+        )?; // [D-1] U32
+        let combined = Tensor::cat(&[&target_argmaxes_t, &chain_cat], 0)?
+            .contiguous()?;
+        let combined_host: Vec<u32> = combined
+            .to_vec1::<u32>()
+            .context("sync target_argmaxes + chain_candidates")?;
+        let target_argmaxes: Vec<u32> = combined_host[..(d + 1)].to_vec();
+        let chain_host: &[u32] = &combined_host[(d + 1)..];
+        let mut candidates: Vec<u32> = Vec::with_capacity(d);
+        candidates.push(state.head_prediction);
+        candidates.extend_from_slice(chain_host);
+        debug_assert_eq!(candidates.len(), d);
 
         // ---- Phase 3: accept ----
         let mut accepted = 0usize;
@@ -1177,10 +1219,21 @@ impl Eagle3Engine {
         state.last_h_head = h_out_bonus.squeeze(0)?.contiguous()?;
         // Capture head's argmax at the re-warm position = candidates[0]
         // for the next round. SGLang's `topk_index` analogue.
+        // GPU-side argmax + d2t: `head_prediction_t` stays on device
+        // ready for direct embed lookup at the start of next round's
+        // chain. The host sync for `head_prediction` (u32) happens
+        // here because we need it for next round's verify_input
+        // construction (host-side last_token + GPU head_prediction
+        // works, but committed_tokens still needs a host u32).
         let rewarm_logits_row = rewarm_logits.i(0)?;
-        let rewarm_draft_id = argmax_u32_from_logits(&rewarm_logits_row)
-            .context("greedy argmax for head_prediction at re-warm")?;
-        state.head_prediction = self.head.draft_to_target(&[rewarm_draft_id])?[0];
+        let rewarm_draft_id_t = argmax_u32_gpu(&rewarm_logits_row)
+            .context("argmax_u32_gpu for head_prediction at re-warm")?;
+        let rewarm_target_id_t = d2t_lookup_gpu(&rewarm_draft_id_t, &self.head.d2t)
+            .context("d2t_lookup_gpu for head_prediction at re-warm")?;
+        state.head_prediction = rewarm_target_id_t
+            .to_vec1::<u32>()
+            .context("sync head_prediction host-side at re-warm")?[0];
+        state.head_prediction_t = rewarm_target_id_t;
 
         let stop = !eos_ids.is_empty()
             && committed.iter().any(|t| eos_ids.contains(t));
@@ -1218,6 +1271,26 @@ fn argmax_u32_from_logits(t: &Tensor) -> Result<u32> {
     // t: [draft_vocab] in head dtype. Materialise once on host.
     let v: Vec<f32> = t.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.to_vec1()?;
     Ok(argmax_slice_f32(&v))
+}
+
+/// GPU-side argmax over a 1D logits tensor. Returns a `[1]` U32 tensor
+/// on the same device — no host sync. Used in the Eagle3 chain to keep
+/// successive draft steps fully pipelined.
+fn argmax_u32_gpu(logits_1d: &Tensor) -> Result<Tensor> {
+    let arg = logits_1d.argmax(D::Minus1)?; // scalar U32
+    Ok(arg.unsqueeze(0)?) // [1] U32
+}
+
+/// GPU-side d2t lookup: `target_id = draft_id + d2t[draft_id]`. Inputs
+/// live on device; output is a `[1]` U32 tensor (still on device).
+/// Avoids the host sync that the per-step `draft_to_target` host
+/// hashmap path would force.
+fn d2t_lookup_gpu(draft_id_u32: &Tensor, d2t_i32: &Tensor) -> Result<Tensor> {
+    let offset_i32 = d2t_i32.gather(draft_id_u32, 0)?; // [1] I32
+    let offset_i64 = offset_i32.to_dtype(DType::I64)?;
+    let draft_i64 = draft_id_u32.to_dtype(DType::I64)?;
+    let target_i64 = (draft_i64 + offset_i64)?;
+    Ok(target_i64.to_dtype(DType::U32)?)
 }
 
 fn argmax_slice_f32(v: &[f32]) -> u32 {
