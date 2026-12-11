@@ -6773,6 +6773,7 @@ dependencies = [
  "dashmap",
  "fancy-regex 0.17.0",
  "futures",
+ "half",
  "hf-hub",
  "hyper",
  "hyper-util",

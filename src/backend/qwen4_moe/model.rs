@@ -27,6 +27,7 @@ use crate::backend::traits::{GenerateRequest, StreamChunk};
 
 use super::config::Qwen4Config;
 use super::exact::{self, ExactKernels, QuantRef, MAX_DECODE_ROWS, MAX_ROUTER_ROWS};
+use super::gguf;
 use super::tokenizer::{Qwen4Tokenizer, StreamingByteDecoder};
 
 type CompiledFn = RefCell<Box<dyn FnMut(&[Array]) -> mlx_rs::error::Result<Vec<Array>>>>;
@@ -1233,10 +1234,69 @@ impl MoeWeights {
     }
 }
 
+enum NgramRows {
+    /// Safetensors shards, loaded in GPU memory.
+    Shards {
+        offsets: Vec<i64>,
+        shards: Vec<QuantEmbedding>,
+    },
+    /// Table of a GGUF file, read from the disk cache.
+    File(gguf::NgramTable),
+}
+
+impl NgramRows {
+    /// Rows `indices` as BF16, `[indices, row_dim]`.
+    fn rows(&self, indices: &[i64], num_heads: usize, row_dim: i32) -> Result<Array> {
+        let (offsets, shards) = match self {
+            Self::File(table) => return table.rows(indices),
+            Self::Shards { offsets, shards } => (offsets, shards),
+        };
+        // Fast path for T == 1 decode: just 16 single-row dequants + one concat (no zeros/scatter).
+        if indices.len() == num_heads {
+            let mut rows = Vec::with_capacity(num_heads);
+            for &global_idx in indices {
+                let shard_idx = offsets
+                    .partition_point(|&off| off <= global_idx)
+                    .saturating_sub(1);
+                let local_idx = (global_idx - offsets[shard_idx]) as i32;
+                let idx_arr = Array::from_slice(&[local_idx], &[1]);
+                let row = shards[shard_idx]
+                    .take_dequant(&idx_arr)?
+                    .as_dtype(Dtype::Bfloat16)?;
+                rows.push(row);
+            }
+            Ok(ops::concatenate(&rows, 0)?)
+        } else {
+            let mut by_shard: HashMap<usize, (Vec<i32>, Vec<i32>)> = HashMap::new();
+            for (flat_pos, &global_idx) in indices.iter().enumerate() {
+                let shard_idx = offsets
+                    .partition_point(|&off| off <= global_idx)
+                    .saturating_sub(1);
+                let local_idx = (global_idx - offsets[shard_idx]) as i32;
+                let entry = by_shard.entry(shard_idx).or_default();
+                entry.0.push(flat_pos as i32);
+                entry.1.push(local_idx);
+            }
+            let total_rows = indices.len() as i32;
+            let mut gathered = ops::zeros_dtype(&[total_rows, row_dim], Dtype::Bfloat16)?;
+            for (shard_idx, (positions_vec, local_vec)) in by_shard {
+                let local_arr = Array::from_slice(&local_vec, &[local_vec.len() as i32]);
+                let vals = shards[shard_idx]
+                    .take_dequant(&local_arr)?
+                    .as_dtype(Dtype::Bfloat16)?;
+                let pos_arr = Array::from_slice(&positions_vec, &[positions_vec.len() as i32]);
+                let mut idx_col = pos_arr.reshape(&[positions_vec.len() as i32, 1])?;
+                idx_col = ops::broadcast_to(&idx_col, &[positions_vec.len() as i32, row_dim])?;
+                gathered = ops::indexing::put_along_axis(&gathered, &idx_col, &vals, 0)?;
+            }
+            Ok(gathered)
+        }
+    }
+}
+
 struct PleWeights {
     layer_idx: usize,
-    shard_offsets: Vec<i64>,
-    shards: Vec<QuantEmbedding>,
+    table: NgramRows,
     multipliers: Vec<i64>,
     head_vocab_sizes: Vec<i64>,
     head_offsets: Vec<i64>,
@@ -1719,9 +1779,23 @@ struct Qwen4Model {
 }
 
 impl Qwen4Model {
-    fn load(model_dir: &Path) -> Result<Self> {
-        let config = Qwen4Config::from_dir(model_dir)?;
-        exact::check_layout(&config.text)?;
+    fn load(path: &Path) -> Result<Self> {
+        let (config, weights, ngrams) = if gguf::is_gguf(path) {
+            let checkpoint = gguf::load(path)?;
+            (checkpoint.config, checkpoint.weights, checkpoint.ngrams)
+        } else {
+            let config = Qwen4Config::from_dir(path)?;
+            exact::check_layout(&config.text)?;
+            (config, Self::read_safetensors(path)?, None)
+        };
+        Self::bind(config, weights, ngrams)
+    }
+
+    fn bind(
+        config: Qwen4Config,
+        mut weights: HashMap<String, Array>,
+        ngrams: Option<gguf::NgramTable>,
+    ) -> Result<Self> {
         let kernels = Qwen4Kernels::new()?;
         let exact = ExactKernels::new()?;
         let rope_dims = config.rope_dims();
@@ -1731,41 +1805,6 @@ impl Qwen4Model {
         let inv_freq = Array::from_f32(1.0)
             .divide(Array::from_f32(config.text.rope_theta).power(exponents)?)?;
         eval([&inv_freq])?;
-
-        let index_path = model_dir.join("model.safetensors.index.json");
-        let shard_files: Vec<PathBuf> = if index_path.is_file() {
-            let idx_text = std::fs::read_to_string(&index_path)?;
-            let idx_json: serde_json::Value = serde_json::from_str(&idx_text)?;
-            let wm = idx_json
-                .get("weight_map")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| anyhow!("invalid model.safetensors.index.json"))?;
-            let mut files: Vec<String> = wm
-                .iter()
-                .filter(|(k, _)| k.starts_with("language_model.") || k.starts_with("mtp."))
-                .filter_map(|(_, f)| f.as_str().map(String::from))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            files.sort();
-            files.into_iter().map(|f| model_dir.join(f)).collect()
-        } else {
-            vec![model_dir.join("model.safetensors")]
-        };
-
-        let mut weights: HashMap<String, Array> = HashMap::with_capacity(3200);
-        for shard in &shard_files {
-            tracing::info!("Loading Qwen4 shard {:?}", shard.file_name().unwrap_or_default());
-            let loaded = mlx_rs::with_stream(&mlx_rs::Stream::cpu(), || {
-                Array::load_safetensors(shard)
-            })
-            .with_context(|| format!("load safetensors {:?}", shard))?;
-            for (k, v) in loaded {
-                if k.starts_with("language_model.") || k.starts_with("mtp.") {
-                    weights.insert(k, v);
-                }
-            }
-        }
         let tensor_count = weights.len();
         // Safetensors are read on first use. Left alone, that is one tensor at a time during
         // the first prompt; asked for together, the disk serves them in parallel.
@@ -1773,7 +1812,7 @@ impl Qwen4Model {
 
         let embed_tokens =
             QuantEmbedding::load(&weights, &config, "language_model.model.embed_tokens")?;
-        let ple = Self::build_ple_weights(&config, &weights)?;
+        let ple = Self::build_ple_weights(&config, &weights, ngrams)?;
 
         let mut layers = Vec::with_capacity(config.text.num_hidden_layers);
         for i in 0..config.text.num_hidden_layers {
@@ -1855,9 +1894,48 @@ impl Qwen4Model {
         })
     }
 
+    fn read_safetensors(model_dir: &Path) -> Result<HashMap<String, Array>> {
+        let index_path = model_dir.join("model.safetensors.index.json");
+        let shard_files: Vec<PathBuf> = if index_path.is_file() {
+            let idx_text = std::fs::read_to_string(&index_path)?;
+            let idx_json: serde_json::Value = serde_json::from_str(&idx_text)?;
+            let wm = idx_json
+                .get("weight_map")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| anyhow!("invalid model.safetensors.index.json"))?;
+            let mut files: Vec<String> = wm
+                .iter()
+                .filter(|(k, _)| k.starts_with("language_model.") || k.starts_with("mtp."))
+                .filter_map(|(_, f)| f.as_str().map(String::from))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            files.sort();
+            files.into_iter().map(|f| model_dir.join(f)).collect()
+        } else {
+            vec![model_dir.join("model.safetensors")]
+        };
+
+        let mut weights: HashMap<String, Array> = HashMap::with_capacity(3200);
+        for shard in &shard_files {
+            tracing::info!("Loading Qwen4 shard {:?}", shard.file_name().unwrap_or_default());
+            let loaded = mlx_rs::with_stream(&mlx_rs::Stream::cpu(), || {
+                Array::load_safetensors(shard)
+            })
+            .with_context(|| format!("load safetensors {:?}", shard))?;
+            for (k, v) in loaded {
+                if k.starts_with("language_model.") || k.starts_with("mtp.") {
+                    weights.insert(k, v);
+                }
+            }
+        }
+        Ok(weights)
+    }
+
     fn build_ple_weights(
         config: &Qwen4Config,
         weights: &HashMap<String, Array>,
+        ngrams: Option<gguf::NgramTable>,
     ) -> Result<Option<PleWeights>> {
         let Some(&ple_id_1based) = config.text.ple_layer_ids.first() else {
             return Ok(None);
@@ -1866,7 +1944,7 @@ impl Qwen4Model {
         let p = format!("language_model.model.layers.{layer_idx}.ple");
         let base = format!("{p}.ple_embedding");
         let mult_key = format!("{base}.layer_multipliers");
-        if !weights.contains_key(&mult_key) {
+        if ngrams.is_none() && !weights.contains_key(&mult_key) {
             return Ok(None);
         }
 
@@ -1879,22 +1957,33 @@ impl Qwen4Model {
             Ok(arr.as_slice::<i64>().to_vec())
         };
 
-        let multipliers = read_i64_vec(&mult_key)?;
-        let head_vocab_sizes = read_i64_vec(&format!("{base}.ngram_heads_vocab_sizes"))?;
-        let head_offsets = read_i64_vec(&format!("{base}.ngram_heads_offsets"))?;
-
-        let shard_prefix = format!("{base}.ngram_embedding.shards");
-        let mut shard_offsets = Vec::with_capacity(config.text.split_ngram_parts + 1);
-        let mut shards = Vec::with_capacity(config.text.split_ngram_parts);
-        let mut running = 0i64;
-        shard_offsets.push(0);
-        for s in 0..config.text.split_ngram_parts {
-            let sp = format!("{shard_prefix}.{s}");
-            let emb = QuantEmbedding::load(weights, config, &sp)?;
-            running += emb.weight.shape()[0] as i64;
-            shard_offsets.push(running);
-            shards.push(emb);
-        }
+        let (table, multipliers, head_vocab_sizes, head_offsets) = match ngrams {
+            Some(mut table) => {
+                let multipliers = std::mem::take(&mut table.multipliers);
+                let vocab_sizes = std::mem::take(&mut table.head_vocab_sizes);
+                let offsets = std::mem::take(&mut table.head_offsets);
+                (NgramRows::File(table), multipliers, vocab_sizes, offsets)
+            }
+            None => {
+                let parts = config.text.split_ngram_parts;
+                let mut offsets = vec![0i64];
+                let mut shards = Vec::with_capacity(parts);
+                let mut running = 0i64;
+                for s in 0..parts {
+                    let prefix = format!("{base}.ngram_embedding.shards.{s}");
+                    let emb = QuantEmbedding::load(weights, config, &prefix)?;
+                    running += emb.weight.shape()[0] as i64;
+                    offsets.push(running);
+                    shards.push(emb);
+                }
+                (
+                    NgramRows::Shards { offsets, shards },
+                    read_i64_vec(&mult_key)?,
+                    read_i64_vec(&format!("{base}.ngram_heads_vocab_sizes"))?,
+                    read_i64_vec(&format!("{base}.ngram_heads_offsets"))?,
+                )
+            }
+        };
 
         let h = config.text.hidden_size as i32;
         let conv_dilation = config.text.ngram_size as i32;
@@ -1903,8 +1992,7 @@ impl Qwen4Model {
 
         Ok(Some(PleWeights {
             layer_idx,
-            shard_offsets,
-            shards,
+            table,
             multipliers,
             head_vocab_sizes,
             head_offsets,
@@ -2031,50 +2119,11 @@ impl Qwen4Model {
         }
 
         // 2) Gather & dequantize touched rows.
-        // Fast path for T == 1 decode: just 16 single-row dequants + one concat (no zeros/scatter).
-        let embeddings = if t == 1 {
-            let mut rows = Vec::with_capacity(num_heads);
-            for &global_idx in &flat_indices {
-                let shard_idx = ple
-                    .shard_offsets
-                    .partition_point(|&off| off <= global_idx)
-                    .saturating_sub(1);
-                let local_idx = (global_idx - ple.shard_offsets[shard_idx]) as i32;
-                let idx_arr = Array::from_slice(&[local_idx], &[1]);
-                let row = ple.shards[shard_idx]
-                    .take_dequant(&idx_arr)?
-                    .as_dtype(Dtype::Bfloat16)?;
-                rows.push(row);
-            }
-            ops::concatenate(&rows, 0)?
-                .reshape(&[1, 1, self.config.text.ple_embed_dim as i32])?
-        } else {
-            let mut by_shard: HashMap<usize, (Vec<i32>, Vec<i32>)> = HashMap::new();
-            for (flat_pos, &global_idx) in flat_indices.iter().enumerate() {
-                let shard_idx = ple
-                    .shard_offsets
-                    .partition_point(|&off| off <= global_idx)
-                    .saturating_sub(1);
-                let local_idx = (global_idx - ple.shard_offsets[shard_idx]) as i32;
-                let entry = by_shard.entry(shard_idx).or_default();
-                entry.0.push(flat_pos as i32);
-                entry.1.push(local_idx);
-            }
-            let row_dim = (self.config.text.ple_embed_dim / num_heads) as i32;
-            let total_rows = flat_indices.len() as i32;
-            let mut gathered = ops::zeros_dtype(&[total_rows, row_dim], Dtype::Bfloat16)?;
-            for (shard_idx, (positions_vec, local_vec)) in by_shard {
-                let local_arr = Array::from_slice(&local_vec, &[local_vec.len() as i32]);
-                let vals = ple.shards[shard_idx]
-                    .take_dequant(&local_arr)?
-                    .as_dtype(Dtype::Bfloat16)?;
-                let pos_arr = Array::from_slice(&positions_vec, &[positions_vec.len() as i32]);
-                let mut idx_col = pos_arr.reshape(&[positions_vec.len() as i32, 1])?;
-                idx_col = ops::broadcast_to(&idx_col, &[positions_vec.len() as i32, row_dim])?;
-                gathered = ops::indexing::put_along_axis(&gathered, &idx_col, &vals, 0)?;
-            }
-            gathered.reshape(&[1, t as i32, self.config.text.ple_embed_dim as i32])?
-        };
+        let row_dim = (self.config.text.ple_embed_dim / num_heads) as i32;
+        let embeddings = ple
+            .table
+            .rows(&flat_indices, num_heads, row_dim)?
+            .reshape(&[1, t as i32, self.config.text.ple_embed_dim as i32])?;
 
         // 3) Gated PLE projection + dilated short causal conv1d, every step rounded to BF16.
         let project = |w: &LinearWeight| {
@@ -3183,7 +3232,13 @@ impl Drop for Qwen4Worker {
     }
 }
 
-pub fn is_qwen4_moe_dir(model_dir: &Path) -> bool {
+/// Whether this engine runs the model in `path`. Every GGUF file comes here: no other engine
+/// reads that format, and the loader names the family it refuses.
+pub fn is_qwen4_moe(path: &Path) -> bool {
+    gguf::is_gguf(path) || is_qwen4_moe_dir(path)
+}
+
+fn is_qwen4_moe_dir(model_dir: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
         return false;
     };
@@ -3211,7 +3266,7 @@ pub fn spawn_qwen4_worker(path: PathBuf) -> Result<Qwen4Worker> {
                         let _ = memory::set_wired_limit(limit);
                     }
                 }
-                let tokenizer = match Qwen4Tokenizer::from_dir(&path) {
+                let tokenizer = match Qwen4Tokenizer::from_path(&path) {
                     Ok(t) => t,
                     Err(e) => {
                         let _ = ready_tx.send(Err(format!("Qwen4Tokenizer failed: {e:#}")));
@@ -4043,5 +4098,110 @@ mod tests {
         assert!(!sdpa_rows_share_a_plan(1024, 1026));
         assert!(sdpa_rows_share_a_plan(1025, 1027));
         assert!(!sdpa_rows_share_a_plan(50, 58));
+    }
+
+    /// Compares a GGUF file with a safetensors checkpoint of the same base model, tensor by
+    /// tensor. `VELOX_TEST_GGUF=… VELOX_TEST_QWEN4_DIR=… cargo test --release --features mlx
+    /// gguf_matches -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs two 35 GB checkpoints"]
+    fn gguf_matches_the_original_layout() {
+        let path = |name: &str| PathBuf::from(std::env::var(name).expect(name));
+        let (file, dir) = (path("VELOX_TEST_GGUF"), path("VELOX_TEST_QWEN4_DIR"));
+        let checkpoint = gguf::load(&file).unwrap();
+        let reference_config = Qwen4Config::from_dir(&dir).unwrap();
+        let mut reference = Qwen4Model::read_safetensors(&dir).unwrap();
+
+        let mut text = checkpoint.config.text.clone();
+        text.split_ngram_parts = reference_config.text.split_ngram_parts;
+        assert_eq!(format!("{text:?}"), format!("{:?}", reference_config.text));
+
+        let (ours, theirs) = (
+            Qwen4Tokenizer::from_path(&file).unwrap(),
+            Qwen4Tokenizer::from_path(&dir).unwrap(),
+        );
+        let sample = "L'été, 3 élèves codent :\n\tfn main() { println!(\"héhé 你好 🎉\"); }";
+        assert_eq!(ours.encode_ordinary(sample), theirs.encode_ordinary(sample));
+        for name in ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>"] {
+            assert_eq!(ours.special_id(name), theirs.special_id(name), "{name}");
+        }
+
+        let dense = |weights: &HashMap<String, Array>, config: &Qwen4Config, name: &str| {
+            let weight = take_weight(weights, &format!("{name}.weight")).unwrap();
+            let Some(scales) = weights.get(&format!("{name}.scales")) else {
+                return weight.as_dtype(Dtype::Float32).unwrap();
+            };
+            let quant = config.quant_for(name);
+            let biases = take_weight(weights, &format!("{name}.biases")).unwrap();
+            let options = ops::DequantizeOptions {
+                bits: Some(quant.bits),
+                group_size: Some(quant.group_size),
+                ..Default::default()
+            };
+            ops::dequantize(&weight, scales, &biases, options)
+                .unwrap()
+                .as_dtype(Dtype::Float32)
+                .unwrap()
+        };
+        let mut names: Vec<String> = checkpoint
+            .weights
+            .keys()
+            .filter_map(|key| key.strip_suffix(".weight"))
+            .map(String::from)
+            .collect();
+        names.sort();
+        let mut worst = Vec::new();
+        for name in &names {
+            let ours = dense(&checkpoint.weights, &checkpoint.config, name);
+            let theirs = dense(&reference, &reference_config, name);
+            assert_eq!(ours.shape(), theirs.shape(), "{name}");
+            let energy = |x: &Array| x.multiply(x).unwrap().mean(None).unwrap().item::<f32>();
+            let error = energy(&ours.subtract(&theirs).unwrap()) / energy(&theirs).max(1e-12);
+            worst.push((error.sqrt(), name.clone()));
+            for part in ["weight", "scales", "biases"] {
+                reference.remove(&format!("{name}.{part}"));
+            }
+        }
+        for name in ["A_log", "dt_bias"] {
+            for layer in (0..40).filter(|layer| layer % 4 != 3) {
+                let key = format!("language_model.model.layers.{layer}.linear_attn.{name}");
+                let gap = take_weight(&checkpoint.weights, &key)
+                    .unwrap()
+                    .subtract(reference.remove(&key).unwrap())
+                    .unwrap();
+                worst.push((gap.abs().unwrap().max(None).unwrap().as_dtype(Dtype::Float32).unwrap().item(), key));
+            }
+        }
+        worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (error, name) in worst.iter().take(40) {
+            println!("{error:.4} {name}");
+        }
+
+        let table = checkpoint.ngrams.unwrap();
+        let shards = Qwen4Model::build_ple_weights(&reference_config, &{
+            let mut all = Qwen4Model::read_safetensors(&dir).unwrap();
+            all.retain(|key, _| key.contains(".ple."));
+            all
+        }, None)
+        .unwrap()
+        .unwrap();
+        assert_eq!(table.multipliers, shards.multipliers);
+        assert_eq!(table.head_offsets, shards.head_offsets);
+        assert_eq!(table.head_vocab_sizes, shards.head_vocab_sizes);
+        let indices: Vec<i64> = (0..64).map(|at| at * 2_500_000 + 17).collect();
+        let (ours, theirs) = (
+            table.rows(&indices).unwrap(),
+            shards.table.rows(&indices, 16, 128).unwrap(),
+        );
+        let gap = ours.subtract(&theirs).unwrap().abs().unwrap().mean(None).unwrap();
+        let size = theirs.abs().unwrap().mean(None).unwrap();
+        let ratio: f32 = gap.divide(size).unwrap().as_dtype(Dtype::Float32).unwrap().item();
+        println!("n-gram rows: {ratio:.4}; not in the GGUF file:");
+        reference.retain(|key, _| !key.contains("ngram_embedding.shards"));
+        println!("{:?}", reference.keys().collect::<Vec<_>>());
+        assert!(ratio < 0.2);
+        // Two quantizations differ by about 0.1 and a retouched layer by up to 0.4; a tensor
+        // in the wrong place or order is as far as an unrelated one, near 1.4.
+        assert!(worst[0].0 < 0.7, "{:?}", worst[0]);
     }
 }

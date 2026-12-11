@@ -45,6 +45,7 @@ fn walk(
         out.push(model);
         return;
     }
+    out.extend(gguf_models(path));
     if depth >= max_depth {
         return;
     }
@@ -83,23 +84,56 @@ fn detect_model(root: &Path, path: &Path) -> Option<DiscoveredModel> {
         });
     }
 
-    // GGUF model (single .gguf file inside a directory)
-    let gguf = std::fs::read_dir(&real_path).ok()?.flatten().find(|e| {
-        e.path()
-            .extension()
-            .map_or(false, |ext| ext == "gguf")
-    });
-    if let Some(gguf_file) = gguf {
-        let name = friendly_name(root, path);
-        return Some(DiscoveredModel {
-            name,
-            path: gguf_file.path(),
-            model_type: ModelType::Llm,
-            format: ModelFormat::Gguf,
-            size_bytes: gguf_file.metadata().ok()?.len(),
-        });
-    }
     None
+}
+
+/// GGUF models lying directly in `path`, split ones counted once.
+fn gguf_models(path: &Path) -> Vec<DiscoveredModel> {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let files: Vec<(String, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let size = std::fs::metadata(entry.path()).ok()?.len();
+            Some((entry.file_name().to_str()?.to_owned(), size))
+        })
+        .collect();
+    files
+        .iter()
+        .filter_map(|(file, size)| {
+            let name = gguf_model_name(file)?;
+            let size_bytes = match file.split_once("-00001-of-") {
+                Some((stem, _)) => files
+                    .iter()
+                    .filter(|(other, _)| other.starts_with(&format!("{stem}-0")))
+                    .map(|(_, size)| size)
+                    .sum(),
+                None => *size,
+            };
+            Some(DiscoveredModel {
+                name: name.to_owned(),
+                path: path.join(file),
+                model_type: ModelType::Llm,
+                format: ModelFormat::Gguf,
+                size_bytes,
+            })
+        })
+        .collect()
+}
+
+/// Model name of a GGUF file: its stem without the part number. `None` for the files that go
+/// with a model without being one, and for every part after the first.
+fn gguf_model_name(file: &str) -> Option<&str> {
+    let stem = file.strip_suffix(".gguf")?;
+    let lower = stem.to_ascii_lowercase();
+    if ["mmproj", "imatrix", "lora"].iter().any(|part| lower.contains(part)) {
+        return None;
+    }
+    match stem.split_once("-00001-of-") {
+        Some((name, _)) => Some(name),
+        None => (!lower.contains("-of-0")).then_some(stem),
+    }
 }
 
 /// Build a human-friendly model name from the path.
@@ -126,4 +160,18 @@ fn dir_size(path: &Path) -> u64 {
     std::fs::read_dir(path).ok().map_or(0, |entries| {
         entries.flatten().map(|e| e.metadata().ok().map_or(0, |m| m.len())).sum()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gguf_models_are_named_after_their_file() {
+        assert_eq!(gguf_model_name("Big-Q4-00001-of-00002.gguf"), Some("Big-Q4"));
+        assert_eq!(gguf_model_name("Big-Q4-00002-of-00002.gguf"), None);
+        assert_eq!(gguf_model_name("Small-Q8_0.gguf"), Some("Small-Q8_0"));
+        assert_eq!(gguf_model_name("mmproj-Big-F16.gguf"), None);
+        assert_eq!(gguf_model_name("README.md"), None);
+    }
 }

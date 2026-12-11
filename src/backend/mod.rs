@@ -4,6 +4,9 @@ pub mod traits;
 pub mod candle;
 
 #[cfg(feature = "mlx")]
+pub mod gguf;
+
+#[cfg(feature = "mlx")]
 pub mod mlx;
 
 #[cfg(feature = "mlx")]

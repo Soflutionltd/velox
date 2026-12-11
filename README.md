@@ -138,8 +138,8 @@ Download [Velox.dmg](https://github.com/Soflutionltd/velox/releases/latest/downl
 edits a folder you choose, runs commands with your approval and connects to MCP servers. It
 updates itself.
 
-The app does not download models. Put an MLX model folder in `~/.velox/models` (it also finds
-those of oMLX in `~/.omlx/models`), or use an online provider such as OpenRouter with your own
+The app does not download models. Put an MLX model folder or a GGUF file in `~/.velox/models` (it
+also finds those of oMLX in `~/.omlx/models`), or use an online provider such as OpenRouter with your own
 API key.
 
 ### From source

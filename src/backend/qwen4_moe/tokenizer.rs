@@ -55,6 +55,29 @@ fn split_reasoning(content: &str) -> (&str, &str) {
 }
 
 impl Qwen4Tokenizer {
+    /// Tokenizer of a checkpoint folder or of a GGUF file.
+    pub fn from_path(path: &Path) -> Result<Self> {
+        if !super::gguf::is_gguf(path) {
+            return Self::from_dir(path);
+        }
+        let tokens = super::gguf::vocabulary(&super::gguf::open(path)?)?;
+        let total = tokens.len();
+        let mut encoder = HashMap::with_capacity(total);
+        let mut specials = HashMap::new();
+        for (id, (bytes, ordinary)) in (0u32..).zip(tokens) {
+            if ordinary {
+                encoder.insert(bytes, id);
+            } else {
+                specials.insert(id, String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        anyhow::ensure!(
+            specials.keys().all(|&id| id as usize >= encoder.len()),
+            "the GGUF vocabulary does not end with its control tokens"
+        );
+        Self::from_vocabulary(encoder, specials, total)
+    }
+
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
         let tiktoken_path = model_dir.join("tiktoken.model");
         let raw = std::fs::read_to_string(&tiktoken_path)
@@ -80,13 +103,6 @@ impl Qwen4Tokenizer {
 
         let num_base = encoder.len();
         let total_vocab = (num_base + 276).max(max_rank + 1);
-        let mut decoder: Vec<Vec<u8>> = vec![Vec::new(); total_vocab];
-        for (bytes, &rank) in &encoder {
-            if (rank as usize) < decoder.len() {
-                decoder[rank as usize] = bytes.clone();
-            }
-        }
-
         let mut known_specials: HashMap<u32, String> = HashMap::new();
         let tok_cfg_path = model_dir.join("tokenizer_config.json");
         if tok_cfg_path.is_file() {
@@ -100,6 +116,24 @@ impl Qwen4Tokenizer {
                         }
                     }
                 }
+            }
+        }
+
+        Self::from_vocabulary(encoder, known_specials, total_vocab)
+    }
+
+    /// `encoder` holds the ordinary tokens, whose ids come first; every later id is a control
+    /// token, named in `known_specials` or reserved.
+    fn from_vocabulary(
+        encoder: HashMap<Vec<u8>, u32>,
+        known_specials: HashMap<u32, String>,
+        total_vocab: usize,
+    ) -> Result<Self> {
+        let num_base = encoder.len();
+        let mut decoder: Vec<Vec<u8>> = vec![Vec::new(); total_vocab];
+        for (bytes, &rank) in &encoder {
+            if (rank as usize) < decoder.len() {
+                decoder[rank as usize] = bytes.clone();
             }
         }
 

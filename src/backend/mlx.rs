@@ -536,7 +536,7 @@ impl InferenceBackend for MlxBackend {
     async fn load_model(&self, path: &Path) -> anyhow::Result<ModelHandle> {
         let path_owned = path.to_path_buf();
         let worker = tokio::task::spawn_blocking(move || -> anyhow::Result<LoadedWorker> {
-            if super::qwen4_moe::model::is_qwen4_moe_dir(&path_owned) {
+            if super::qwen4_moe::model::is_qwen4_moe(&path_owned) {
                 tracing::info!("Detected qwen4_moe checkpoint at {:?}; using native Rust Qwen4 MLX engine", path_owned);
                 Ok(LoadedWorker::Qwen4Moe(
                     super::qwen4_moe::model::spawn_qwen4_worker(path_owned)?,

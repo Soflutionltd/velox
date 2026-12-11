@@ -68,6 +68,7 @@ mlx-rs = { git = "https://github.com/oxiglade/mlx-rs", branch = "main", optional
 mlx-lm = { git = "https://github.com/oxiglade/mlx-rs", branch = "main", optional = true }
 base64 = { version = "0.22", optional = true }
 fancy-regex = { version = "0.17", optional = true }
+half = { version = "2", optional = true }
 
 # HuggingFace model download
 hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls"] }
@@ -81,7 +82,7 @@ tonic-build = "0.12"
 default = ["candle-metal"]
 candle = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:minijinja", "dep:minijinja-contrib"]
 candle-metal = ["candle", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
-mlx = ["dep:mlx-rs", "dep:mlx-lm", "dep:base64", "dep:fancy-regex"]
+mlx = ["dep:mlx-rs", "dep:mlx-lm", "dep:base64", "dep:fancy-regex", "dep:half"]
 llamacpp = []
 mistralrs = ["dep:mistralrs"]
 
