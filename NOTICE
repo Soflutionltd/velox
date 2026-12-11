@@ -1,0 +1,15 @@
+Velox
+Copyright (c) 2026 Antoine Pinelli / Soflution
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software from:
+
+- MLX and mlx-lm, Copyright (c) 2023-2026 Apple Inc., MIT License.
+  See vendor/mlx-quantized/LICENSE and the headers of the Metal kernels.
+- oMLX (https://github.com/jundot/omlx), Apache License 2.0.
+  Kernels in src/backend/qwen4_moe/exact/ are copied or adapted from it; each file says so.
+- mlx-serve, Copyright (c) 2026 David Dalcu, MIT License.
+  Reproduced in the headers of the kernels adapted from it.
+
+The desktop app in apps/desktop has its own LICENSE and NOTICE files.

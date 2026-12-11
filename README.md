@@ -21,7 +21,7 @@
 ```bash
 $ velox pull qwen3-4b-4bit
 $ velox serve --model-dir ~/.velox/models/Qwen3-4B-4bit
-listening on http://0.0.0.0:8000
+listening on http://127.0.0.1:8000
 
 $ curl localhost:8000/v1/chat/completions -d '{
     "model": "Qwen3-4B-4bit",
@@ -130,6 +130,17 @@ See [`BENCHMARKS.md`](./BENCHMARKS.md) for the full methodology and historical n
 ---
 
 ## Quick start
+
+### Desktop app
+
+Download [Velox.dmg](https://github.com/Soflutionltd/velox/releases/latest/download/Velox.dmg)
+(Apple Silicon, macOS 27 or later, signed and notarized). The inference engine is inside: the app chats, reads and
+edits a folder you choose, runs commands with your approval and connects to MCP servers. It
+updates itself.
+
+The app does not download models. Put an MLX model folder in `~/.velox/models` (it also finds
+those of oMLX in `~/.omlx/models`), or use an online provider such as OpenRouter with your own
+API key.
 
 ### From source
 
@@ -319,6 +330,8 @@ assets/             # Branding + benchmark charts
 ## Attribution
 
 Velox vendors and ports Metal kernels from [Apple's MLX](https://github.com/ml-explore/mlx) project (MIT-licensed) into pure Rust. The original sources live unmodified in [`vendor/mlx-quantized/`](vendor/mlx-quantized/) with the original `LICENSE` and a pinned upstream commit. See [`vendor/mlx-quantized/README.md`](vendor/mlx-quantized/README.md) for the porting roadmap and current status.
+
+The Qwen4 MoE backend also copies or adapts kernels from [oMLX](https://github.com/jundot/omlx) (Apache-2.0) and mlx-serve (MIT). See [NOTICE](NOTICE).
 
 ## License
 
