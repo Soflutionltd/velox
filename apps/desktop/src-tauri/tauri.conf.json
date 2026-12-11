@@ -2,34 +2,52 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Velox",
   "version": "0.1.0",
-  "identifier": "com.soflution.velox.desktop",
+  "identifier": "com.soflution.velox",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
-    "devUrl": "http://127.0.0.1:1420",
-    "frontendDist": "../dist"
+    "frontendDist": "../ui"
   },
   "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; img-src 'self' data: blob:;"
+    },
     "windows": [
       {
+        "label": "main",
         "title": "Velox",
-        "width": 1120,
+        "width": 1240,
         "height": 820,
-        "minWidth": 720,
-        "minHeight": 640,
-        "resizable": true,
-        "center": true
+        "minWidth": 880,
+        "minHeight": 600,
+        "backgroundColor": "#ffffff"
       }
-    ],
-    "security": {
-      "csp": null
-    }
+    ]
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "shortDescription": "Local visual AI workspace",
+    "longDescription": "Velox Desktop chats with oMLX, Velox, llama-server or an external server, entirely from this window.",
     "category": "DeveloperTool",
-    "shortDescription": "Cross-platform desktop controller for Velox.",
-    "longDescription": "Start, stop and monitor the Velox Rust-native LLM inference server from a native desktop app."
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "section": "devel",
+        "depends": ["libssl3 | libssl3t64", "libgomp1"]
+      },
+      "rpm": {
+        "depends": ["libssl.so.3()(64bit)", "libgomp.so.1()(64bit)"]
+      }
+    }
   }
 }

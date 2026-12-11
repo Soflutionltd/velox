@@ -1,0 +1,1106 @@
+import { renderMarkdown } from "./markdown.js";
+
+const icons = {
+  sidebar: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>`,
+  newChat: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`,
+  search: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>`,
+  plus: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  folder: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`,
+  settings: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>`,
+  diff: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v14"/><path d="M5 10h14"/><path d="M5 21h14"/></svg>`,
+  arrowUp: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>`,
+  stop: `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>`,
+  chevron: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>`,
+  close: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+  edit: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>`,
+  trash: `<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>`,
+  laptop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M2 20h20"/></svg>`,
+  cpu: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`,
+  plug: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/></svg>`,
+  link: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+  sliders: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>`,
+  terminal: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
+  globe: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18"/></svg>`,
+};
+
+const dict = {
+  fr: {
+    newChat: "Nouvelle discussion",
+    search: "Rechercher…",
+    projects: "Projets",
+    recent: "Discussions",
+    settings: "Paramètres",
+    model: "Modèle",
+    folder: "Ouvrir un dossier",
+    diffs: "Diffs",
+    placeholder: "Écrire un message…",
+    emptyTitle: "Comment puis-je vous aider ?",
+    emptySub: "Tout tourne en local sur votre machine. Choisissez un dossier en haut pour travailler sur vos fichiers.",
+    emptyOffline: "Aucun moteur local actif. Ouvrez Paramètres pour démarrer un moteur.",
+    reasoning: "Raisonnement",
+    allowOnce: "Autoriser une fois",
+    allowChat: "Autoriser pour ce chat",
+    deny: "Refuser",
+    accept: "Accepter",
+    reject: "Refuser",
+    acceptAll: "Tout accepter",
+    rejectAll: "Tout refuser",
+    engine: "Moteur et modèles",
+    connectors: "Connecteurs MCP",
+    integrations: "Intégrations",
+    general: "Général",
+    close: "Fermer",
+    save: "Enregistrer",
+    start: "Démarrer",
+    stopEngine: "Arrêter",
+    restart: "Redémarrer",
+    test: "Tester",
+    copy: "Copier",
+    copied: "Copié",
+    localReady: "Local",
+    offline: "Hors ligne",
+    thisMac: "Ce Mac",
+    webSearch: "Web",
+    webSearchOn: "Recherche sur Internet activée",
+    webSearchOff: "Activer la recherche sur Internet",
+    noDiffs: "Aucune modification en attente.",
+    none: "Aucun moteur ne répond. Vérifiez vos réglages dans Moteur et modèles.",
+  },
+  en: {
+    newChat: "New chat",
+    search: "Search…",
+    projects: "Projects",
+    recent: "Chats",
+    settings: "Settings",
+    model: "Model",
+    folder: "Open folder",
+    diffs: "Diffs",
+    placeholder: "Message Velox…",
+    emptyTitle: "How can I help?",
+    emptySub: "Everything runs locally on your computer. Pick a folder above to work directly on local files.",
+    emptyOffline: "No local engine running. Open Settings to start an engine.",
+    reasoning: "Reasoning",
+    allowOnce: "Allow once",
+    allowChat: "Allow for this chat",
+    deny: "Deny",
+    accept: "Accept",
+    reject: "Reject",
+    acceptAll: "Accept all",
+    rejectAll: "Reject all",
+    engine: "Engine & models",
+    connectors: "MCP connectors",
+    integrations: "Integrations",
+    general: "General",
+    close: "Close",
+    save: "Save",
+    start: "Start",
+    stopEngine: "Stop",
+    restart: "Restart",
+    test: "Test",
+    copy: "Copy",
+    copied: "Copied",
+    localReady: "Local",
+    offline: "Offline",
+    thisMac: "This Mac",
+    webSearch: "Web",
+    webSearchOn: "Web search enabled",
+    webSearchOff: "Enable web search",
+    noDiffs: "No pending edits.",
+    none: "No engine reachable. Check Engine & models.",
+  },
+};
+
+const state = {
+  boot: null,
+  session: null,
+  query: "",
+  draft: "",
+  attachments: [],
+  settings: false,
+  tab: "engine",
+  collapsed: false,
+  diffs: false,
+  streaming: false,
+  live: "",
+  thinking: "",
+  tools: [],
+  approval: null,
+  stats: "",
+  error: "",
+  webSearch: null,
+  webTestMsg: "",
+};
+
+const t = () => dict[state.boot?.config?.language === "en" ? "en" : "fr"];
+const invoke = (cmd, args = {}) => window.__TAURI__.core.invoke(cmd, args);
+const $ = (html) => {
+  const node = document.createElement("template");
+  node.innerHTML = html.trim();
+  return node.content.firstElementChild;
+};
+const esc = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+async function copyText(value, button) {
+  await navigator.clipboard.writeText(value);
+  if (button) {
+    const prev = button.textContent;
+    button.textContent = t().copied;
+    setTimeout(() => { button.textContent = prev; }, 1400);
+  }
+}
+
+function pendingEdits() {
+  return (state.session?.staged_edits || []).filter((edit) => edit.status === "pending");
+}
+
+function applyTheme() {
+  document.documentElement.dataset.theme = state.boot?.config?.theme === "dark" ? "dark" : "light";
+  document.documentElement.lang = state.boot?.config?.language === "en" ? "en" : "fr";
+}
+
+function activeModels(engine) {
+  return engine.models?.length ? engine.models : (engine.model ? [engine.model] : []);
+}
+
+function pickedModel(engine) {
+  const models = activeModels(engine);
+  const wanted = state.boot?.config?.selected_model_id;
+  if (wanted && models.includes(wanted)) return wanted;
+  return engine.model || models[0] || "";
+}
+
+async function boot(openSettings) {
+  state.boot = await invoke("bootstrap");
+  if (state.webSearch === null) {
+    state.webSearch = Boolean(state.boot?.config?.web_search_default);
+  }
+  applyTheme();
+  if (openSettings || state.boot.open_engine_settings) state.settings = true;
+  render();
+}
+
+function scrollMessagesToBottom() {
+  const scroller = document.getElementById("messages-scroll");
+  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function updateLiveBubble() {
+  const liveNode = document.getElementById("live-assistant");
+  if (!liveNode) {
+    render();
+    return;
+  }
+  const labels = t();
+  const replacement = messageNode(
+    { role: "assistant", content: state.live, thinking: state.thinking, tool_calls: state.tools },
+    labels,
+    true,
+  );
+  replacement.id = "live-assistant";
+  liveNode.replaceWith(replacement);
+  scrollMessagesToBottom();
+}
+
+function render() {
+  const root = document.getElementById("app");
+  const labels = t();
+  const engine = state.boot?.engine || {};
+  const sessions = (state.boot?.sessions || []).filter((item) => {
+    const q = state.query.trim().toLowerCase();
+    return !q || item.title.toLowerCase().includes(q);
+  });
+
+  const activeEl = document.activeElement?.id;
+  const selStart = document.activeElement?.selectionStart;
+
+  root.innerHTML = "";
+  const shell = $("<div class='shell'></div>");
+  if (state.collapsed) shell.classList.add("collapsed");
+  shell.append(sidebar(labels, sessions, engine), main(labels, engine));
+  root.append(shell);
+  if (state.settings) root.append(settingsModal(labels));
+
+  wire();
+
+  if (activeEl === "search") {
+    const searchEl = document.getElementById("search");
+    if (searchEl) {
+      searchEl.focus();
+      if (typeof selStart === "number") searchEl.setSelectionRange(selStart, selStart);
+    }
+  }
+  scrollMessagesToBottom();
+}
+
+function sidebar(labels, sessions, engine) {
+  const node = $("<aside class='sidebar'></aside>");
+  node.innerHTML = `
+    <div class="side-head">
+      <div class="brand"><span class="brand-mark">V</span><span>Velox</span></div>
+      <button class="icon-btn" id="fold" title="Replier" aria-label="Replier">${icons.sidebar}</button>
+    </div>
+    <div class="side-actions">
+      <button class="nav-action" id="new-chat">${icons.newChat}<span>${esc(labels.newChat)}</span></button>
+      <div class="search-wrap">
+        ${icons.search}
+        <input class="search" id="search" placeholder="${esc(labels.search)}" value="${esc(state.query)}">
+      </div>
+    </div>
+    <div class="side-scroll">
+      <div class="side-section">
+        <div class="section-label">
+          <span>${esc(labels.projects)}</span>
+          <button class="icon-btn" id="add-project" title="Nouveau projet" aria-label="Nouveau projet">${icons.plus}</button>
+        </div>
+        <div class="list" id="projects"></div>
+      </div>
+      <div class="side-section">
+        <div class="section-label"><span>${esc(labels.recent)}</span></div>
+        <div class="list" id="recents"></div>
+      </div>
+    </div>
+    <div class="side-foot">
+      <button class="status-pill" id="status-settings" title="${esc(labels.engine)}">
+        <i class="dot ${engine.reachable ? "on" : ""}"></i>
+        <span>${esc(engine.reachable ? labels.localReady : labels.offline)}</span>
+      </button>
+      <button class="settings-trigger" id="open-settings">${icons.settings}<span>${esc(labels.settings)}</span></button>
+    </div>`;
+
+  const projects = node.querySelector("#projects");
+  const projectList = state.boot?.projects || [];
+  if (!projectList.length) {
+    projects.append($(`<div class="side-empty">Aucun projet</div>`));
+  }
+  for (const project of projectList) {
+    const row = $(`<button class="row">${icons.folder}<span class="row-title">${esc(project.name)}</span></button>`);
+    row.title = project.workspace_path || project.name;
+    row.onclick = () => invoke("create_session", { projectId: project.id }).then(openSession);
+    projects.append(row);
+  }
+
+  const recents = node.querySelector("#recents");
+  for (const item of sessions) {
+    const wrap = $("<div class='row-wrap'></div>");
+    const row = $(`<button class="row ${state.session?.id === item.id ? "active" : ""}">
+      <span class="row-title">${esc(item.title)}</span>
+      <span class="row-meta">${item.message_count || 0}</span>
+    </button>`);
+    row.onclick = () => invoke("load_session_cmd", { id: item.id }).then(openSession);
+    const actions = $(`<div class="row-actions">
+      <button class="icon-btn" data-rename aria-label="Renommer">${icons.edit}</button>
+      <button class="icon-btn" data-del aria-label="Supprimer">${icons.trash}</button>
+    </div>`);
+    actions.querySelector("[data-rename]").onclick = async (event) => {
+      event.stopPropagation();
+      const title = prompt("Nouveau titre", item.title);
+      if (title) { await invoke("rename_session", { id: item.id, title }); await boot(false); }
+    };
+    actions.querySelector("[data-del]").onclick = async (event) => {
+      event.stopPropagation();
+      await invoke("delete_session", { id: item.id });
+      if (state.session?.id === item.id) state.session = null;
+      await boot(false);
+    };
+    wrap.append(row, actions);
+    recents.append(wrap);
+  }
+  return node;
+}
+
+function main(labels, engine) {
+  const node = $("<section class='main'></section>");
+  const folder = state.session?.workspace_path?.split(/[/\\]/).filter(Boolean).pop();
+  const count = pendingEdits().length;
+  const title = state.session?.title || labels.newChat;
+  const currentModel = pickedModel(engine);
+
+  node.innerHTML = `
+    <header class="chat-head">
+      <div class="head-left">
+        <button class="icon-btn ${state.collapsed ? "" : "hidden"}" id="unfold" aria-label="Afficher la barre">${icons.sidebar}</button>
+        <span class="chat-title">${esc(title)}</span>
+      </div>
+      <div class="head-right">
+        <button class="head-btn ${folder ? "has-folder" : ""}" id="folder" title="${esc(state.session?.workspace_path || labels.folder)}">
+          ${icons.folder}<span>${esc(folder || labels.folder)}</span>
+        </button>
+        <button class="head-btn" id="diffs">
+          ${icons.diff}<span>${esc(labels.diffs)}</span>${count ? `<span class="badge">${count}</span>` : ""}
+        </button>
+      </div>
+    </header>
+    <div class="messages-scroll" id="messages-scroll">
+      <div class="messages-inner" id="messages"></div>
+    </div>
+    <div class="composer-area">
+      <div class="composer-shell">
+        ${state.error ? `<div class="foot-error">${esc(state.error)}</div>` : ""}
+        <form class="composer-card" id="composer">
+          <div class="chips ${state.attachments.length ? "" : "hidden"}" id="chips"></div>
+          <textarea id="prompt" rows="1" placeholder="${esc(labels.placeholder)}">${esc(state.draft)}</textarea>
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button type="button" class="attach-btn" id="attach" title="Joindre un fichier" aria-label="Joindre">${icons.plus}</button>
+              <button type="button" class="web-toggle ${state.webSearch ? "active" : ""}" id="web-toggle" aria-pressed="${state.webSearch ? "true" : "false"}" title="${esc(state.webSearch ? labels.webSearchOn : labels.webSearchOff)}">
+                ${icons.globe}<span>${esc(labels.webSearch)}</span>
+              </button>
+            </div>
+            <div class="composer-right">
+              <select class="model-select" id="model" aria-label="${esc(labels.model)}"></select>
+              <button class="send-btn" id="go" type="submit" aria-label="${state.streaming ? "Stop" : "Envoyer"}">
+                ${state.streaming ? icons.stop : icons.arrowUp}
+              </button>
+            </div>
+          </div>
+        </form>
+        <div class="composer-foot">
+          <span class="foot-host">${icons.laptop}<span>${esc(folder || labels.thisMac)}</span>${state.webSearch ? `<span class="foot-web">· ${icons.globe} ${esc(labels.webSearchOn)}</span>` : ""}</span>
+          <span>${esc(state.stats || (engine.reachable ? currentModel : labels.offline))}</span>
+        </div>
+      </div>
+    </div>`;
+
+  const chips = node.querySelector("#chips");
+  state.attachments.forEach((doc, index) => {
+    const chip = $(`<span class="chip"><span>${esc(doc.name)}</span><button type="button" aria-label="Retirer">${icons.close}</button></span>`);
+    chip.querySelector("button").onclick = () => {
+      state.attachments.splice(index, 1);
+      render();
+    };
+    chips.append(chip);
+  });
+
+  const select = node.querySelector("#model");
+  const models = activeModels(engine);
+  if (!models.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = labels.model;
+    select.append(opt);
+  }
+  for (const model of models) {
+    const option = document.createElement("option");
+    option.value = model;
+    option.textContent = model;
+    if (model === currentModel) option.selected = true;
+    select.append(option);
+  }
+
+  const box = node.querySelector("#messages");
+  const msgs = state.session?.messages || [];
+  if (!msgs.length && !state.streaming) {
+    box.append($(`<div class="empty-state">
+      <div class="empty-mark">V</div>
+      <h1>${esc(labels.emptyTitle)}</h1>
+      <p>${esc(engine.reachable ? labels.emptySub : labels.emptyOffline)}</p>
+    </div>`));
+  }
+  for (const message of msgs) box.append(messageNode(message, labels));
+  if (state.streaming) {
+    const liveNode = messageNode(
+      { role: "assistant", content: state.live, thinking: state.thinking, tool_calls: state.tools },
+      labels,
+      true,
+    );
+    liveNode.id = "live-assistant";
+    box.append(liveNode);
+  }
+  if (state.diffs) node.append(diffPanel(labels));
+  return node;
+}
+
+function messageNode(message, labels, live = false) {
+  const isUser = message.role === "user";
+  const node = $(`<article class="bubble ${isUser ? "user" : "assistant"}"></article>`);
+  if (!isUser && message.thinking) {
+    const think = $(`<details class="think" ${live && !message.content ? "open" : ""}>
+      <summary>${icons.chevron}<span>${esc(labels.reasoning)}</span></summary>
+      <div class="think-body"></div>
+    </details>`);
+    think.querySelector(".think-body").innerHTML = renderMarkdown(message.thinking);
+    node.append(think);
+  }
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.innerHTML = renderMarkdown(message.content || (live ? "…" : ""));
+  node.append(body);
+
+  for (const tool of message.tool_calls || []) {
+    node.append($(`<details class="tool">
+      <summary>${icons.terminal}<span>${esc(tool.name)}</span></summary>
+      <pre>${esc(tool.result || "")}</pre>
+    </details>`));
+  }
+
+  if (state.approval && live) {
+    const card = $(`<div class="approval">
+      <div class="approval-title">${esc(state.approval.summary)}</div>
+      <div class="approval-actions">
+        <button class="btn btn-primary btn-sm" data-dec="allow_once">${esc(labels.allowOnce)}</button>
+        <button class="btn btn-secondary btn-sm" data-dec="allow_always">${esc(labels.allowChat)}</button>
+        <button class="btn btn-ghost btn-sm" data-dec="deny">${esc(labels.deny)}</button>
+      </div>
+    </div>`);
+    card.querySelectorAll("button").forEach((button) => {
+      button.onclick = () =>
+        invoke("respond_approval", { id: state.approval.id, decision: button.dataset.dec }).then(() => {
+          state.approval = null;
+          updateLiveBubble();
+        });
+    });
+    node.append(card);
+  }
+
+  if (!isUser) decorateCode(body);
+  return node;
+}
+
+function decorateCode(root) {
+  root.querySelectorAll("pre").forEach((pre) => {
+    if (pre.querySelector(".code-bar")) return;
+    const code = pre.querySelector("code");
+    const raw = (code || pre).innerText;
+    const langMatch = code?.className?.match(/language-([a-z0-9_+-]+)/i);
+    const bar = $(`<div class="code-bar"><span>${esc(langMatch ? langMatch[1] : "code")}</span><button type="button" class="copy-code">${esc(t().copy)}</button></div>`);
+    bar.querySelector("button").onclick = (event) => copyText(raw, event.currentTarget);
+    pre.prepend(bar);
+  });
+}
+
+function diffPanel(labels) {
+  const edits = pendingEdits();
+  const node = $("<aside class='diffs'></aside>");
+  node.innerHTML = `
+    <div class="diffs-head">
+      <b>${esc(labels.diffs)} (${edits.length})</b>
+      <div class="actions-row">
+        ${edits.length ? `<button class="btn btn-primary btn-sm" id="accept-all">${esc(labels.acceptAll)}</button>
+        <button class="btn btn-ghost btn-sm" id="reject-all">${esc(labels.rejectAll)}</button>` : ""}
+        <button class="icon-btn" id="close-diffs" aria-label="${esc(labels.close)}">${icons.close}</button>
+      </div>
+    </div>
+    <div class="diffs-body" id="diff-list"></div>`;
+  const list = node.querySelector("#diff-list");
+  if (!edits.length) {
+    list.append($(`<p class="muted">${esc(labels.noDiffs)}</p>`));
+  }
+  for (const edit of edits) {
+    const card = $(`<div class="diff-card">
+      <b>${esc(edit.path)}</b>
+      <p class="muted">${esc(edit.summary || edit.kind)}</p>
+      <pre>${esc(edit.diff || "")}</pre>
+      <div class="actions-row">
+        <button class="btn btn-primary btn-sm" data-ok>${esc(labels.accept)}</button>
+        <button class="btn btn-secondary btn-sm" data-no>${esc(labels.reject)}</button>
+      </div>
+    </div>`);
+    card.querySelector("[data-ok]").onclick = () => invoke("apply_edit", { sessionId: state.session.id, editId: edit.id }).then(openSession);
+    card.querySelector("[data-no]").onclick = () => invoke("discard_edit", { sessionId: state.session.id, editId: edit.id }).then(openSession);
+    list.append(card);
+  }
+  node.querySelector("#accept-all")?.addEventListener("click", () => invoke("apply_all_edits", { sessionId: state.session.id }).then(openSession));
+  node.querySelector("#reject-all")?.addEventListener("click", () => invoke("discard_all_edits", { sessionId: state.session.id }).then(openSession));
+  node.querySelector("#close-diffs").onclick = () => { state.diffs = false; render(); };
+  return node;
+}
+
+function settingsModal(labels) {
+  const scrim = $("<div class='settings-scrim'></div>");
+  scrim.onclick = (event) => { if (event.target === scrim) { state.settings = false; render(); } };
+  const tabs = [
+    ["engine", labels.engine, icons.cpu],
+    ["mcp", labels.connectors, icons.plug],
+    ["links", labels.integrations, icons.link],
+    ["general", labels.general, icons.sliders],
+  ];
+  const currentTab = tabs.find(([id]) => id === state.tab) || tabs[0];
+  const sheet = $("<div class='sheet'></div>");
+  sheet.innerHTML = `
+    <nav class="sheet-nav">
+      <div class="sheet-nav-title">${esc(labels.settings)}</div>
+      ${tabs.map(([id, label, icon]) => `<button class="tab-btn" data-tab="${id}" aria-selected="${id === state.tab}">${icon}<span>${esc(label)}</span></button>`).join("")}
+    </nav>
+    <div class="sheet-main">
+      <div class="sheet-head">
+        <h2>${esc(currentTab[1])}</h2>
+        <button class="icon-btn" id="close-settings" aria-label="${esc(labels.close)}">${icons.close}</button>
+      </div>
+      <div class="sheet-body" id="panel"></div>
+    </div>`;
+  sheet.querySelectorAll("[data-tab]").forEach((button) => {
+    button.onclick = () => { state.tab = button.dataset.tab; render(); };
+  });
+  sheet.querySelector("#close-settings").onclick = () => { state.settings = false; render(); };
+  sheet.querySelector("#panel").append(panel(labels));
+  scrim.append(sheet);
+  return scrim;
+}
+
+function panel(labels) {
+  if (state.tab === "mcp") return mcpPanel(labels);
+  if (state.tab === "links") return linkPanel(labels);
+  if (state.tab === "general") return generalPanel(labels);
+  return enginePanel(labels);
+}
+
+function enginePanel(labels) {
+  const engine = state.boot.engine;
+  const cfg = state.boot.config;
+  const frag = document.createDocumentFragment();
+
+  const statusCard = $(`<div class="card">
+    <div class="card-head">
+      <span class="card-title">Moteur actif</span>
+      <span class="status-tag ${engine.reachable ? "ok" : "warn"}">
+        <i class="dot ${engine.reachable ? "on" : ""}"></i>
+        ${esc(engine.reachable ? engine.base_url : labels.offline)}
+      </span>
+    </div>
+    <div class="radio-grid" id="modes"></div>
+    <p class="muted">${esc(engine.omlx_available
+      ? `Moteur MLX local détecté sur ${engine.omlx_host}:${engine.omlx_port}.`
+      : "Sélectionnez Velox, llama-server ou un serveur OpenAI externe.")}</p>
+    <div class="actions-row">
+      <button class="btn btn-primary" id="save-engine">${esc(labels.save)}</button>
+      <button class="btn btn-secondary" id="start-engine">${esc(labels.start)}</button>
+      <button class="btn btn-secondary" id="stop-engine">${esc(labels.stopEngine)}</button>
+      <button class="btn btn-secondary" id="restart-engine">${esc(labels.restart)}</button>
+      <button class="btn btn-ghost" id="test-engine">${esc(labels.test)}</button>
+    </div>
+  </div>`);
+
+  const modes = [
+    ["omlx", "oMLX (MLX local)", engine.omlx_available],
+    ["velox", "Velox (Rust natif)", true],
+    ["llama", "llama-server", true],
+    ["external", "Serveur externe", true],
+  ];
+  const modesBox = statusCard.querySelector("#modes");
+  const activeMode = cfg.engine_mode === "auto" ? engine.mode : cfg.engine_mode;
+  for (const [id, label, show] of modes) {
+    if (!show) continue;
+    modesBox.append($(`<label class="radio-card">
+      <input type="radio" name="mode" value="${id}" ${activeMode === id ? "checked" : ""}>
+      <span>${esc(label)}</span>
+    </label>`));
+  }
+
+  const configCard = $(`<div class="card">
+    <span class="card-title">Paramètres des moteurs</span>
+    <div class="grid-2">
+      <label class="field-label">Binaire Velox<input class="field" id="velox-bin" value="${esc(cfg.velox_bin || engine.velox_bin)}" placeholder="VELOX_BIN"></label>
+      <label class="field-label">Dossier de modèles Velox<input class="field" id="velox-dir" value="${esc(cfg.velox_model_dir || "")}" placeholder="~/.velox/models"></label>
+      <label class="field-label">Port Velox<input class="field" id="velox-port" type="number" value="${cfg.velox_port || 8002}"></label>
+      <label class="field-label">Modèle par défaut<input class="field" id="default-model" value="${esc(pickedModel(engine))}"></label>
+      <label class="field-label">Binaire llama-server<input class="field" id="llama-bin" value="${esc(cfg.llama_server_path || engine.llama_bin)}" placeholder="binaire déjà installé"></label>
+      <label class="field-label">Modèle GGUF<input class="field" id="llama-model" value="${esc(cfg.llama_model_path || "")}"></label>
+      <label class="field-label">Port llama-server<input class="field" id="llama-port" type="number" value="${cfg.llama_port || 8088}"></label>
+      <label class="field-label">Fenêtre de contexte<input class="field" id="ctx" type="number" value="${cfg.context_window || 0}" placeholder="0 = auto"></label>
+      <label class="field-label">URL externe<input class="field" id="ext-url" value="${esc(cfg.external_base_url || "")}" placeholder="https://…/v1"></label>
+      <label class="field-label">Clé API externe<input class="field" id="ext-key" type="password" placeholder="stockée hors config"></label>
+    </div>
+    ${engine.log_tail ? `<pre class="log-box">${esc(engine.log_tail)}</pre>` : ""}
+  </div>`);
+
+  statusCard.querySelector("#save-engine").onclick = () => saveEngine(false);
+  statusCard.querySelector("#start-engine").onclick = async () => { await saveEngine(true); state.boot = await invoke("start_engine"); render(); };
+  statusCard.querySelector("#stop-engine").onclick = async () => { state.boot = await invoke("stop_engine"); render(); };
+  statusCard.querySelector("#restart-engine").onclick = async () => { state.boot = await invoke("restart_engine"); render(); };
+  statusCard.querySelector("#test-engine").onclick = async () => {
+    const result = await invoke("test_engine");
+    state.error = result.ok ? "" : result.message;
+    state.boot = await invoke("bootstrap");
+    render();
+  };
+
+  frag.append(statusCard, configCard);
+  return frag;
+}
+
+function formMode() {
+  return document.querySelector("input[name=mode]:checked")?.value || state.boot.config.engine_mode || "auto";
+}
+
+async function saveEngine(quiet) {
+  state.boot = await invoke("save_engine", {
+    form: {
+      mode: formMode(),
+      veloxBin: value("#velox-bin"),
+      veloxModelDir: value("#velox-dir"),
+      veloxPort: Number(value("#velox-port")) || 0,
+      llamaBin: value("#llama-bin"),
+      llamaModel: value("#llama-model"),
+      llamaPort: Number(value("#llama-port")) || 0,
+      externalUrl: value("#ext-url"),
+      externalKey: value("#ext-key"),
+      clearKey: false,
+      contextWindow: Number(value("#ctx")) || 0,
+      selectedModelId: value("#default-model"),
+    },
+  });
+  if (!quiet) render();
+}
+
+function mcpPanel(labels) {
+  const frag = document.createDocumentFragment();
+  const trusted = state.session?.workspace_path &&
+    state.boot.config.trusted_mcp_workspaces?.some((item) => item === state.session.workspace_path);
+
+  const trustCard = $(`<div class="card">
+    <label class="switch-row">
+      <span>Faire confiance aux serveurs MCP du dossier courant (<code>.velox/mcp.json</code>)</span>
+      <input class="switch" type="checkbox" id="trust" ${trusted ? "checked" : ""}>
+    </label>
+    <p class="muted">Les serveurs globaux vivent dans le dossier de configuration système. Les serveurs d'un projet ne démarrent jamais sans votre accord.</p>
+  </div>`);
+  trustCard.querySelector("#trust").onchange = async (event) => {
+    if (!state.session?.workspace_path) return;
+    state.boot = await invoke("set_workspace_trust", {
+      workspacePath: state.session.workspace_path,
+      trusted: event.target.checked,
+    });
+    render();
+  };
+  frag.append(trustCard);
+
+  for (const server of state.boot.mcp || []) {
+    const card = $(`<div class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">${esc(server.name)}</div>
+          <p class="muted">${server.error ? esc(server.error) : `${server.tools?.length || 0} outils · ${esc(server.scope)}`}</p>
+        </div>
+        <div class="actions-row">
+          <input class="switch" type="checkbox" ${server.enabled ? "checked" : ""}>
+          <button class="btn btn-secondary btn-sm" data-test>${esc(labels.test)}</button>
+          <button class="btn btn-danger btn-sm" data-rm>Retirer</button>
+        </div>
+      </div>
+      ${(server.tools || []).length ? `<details class="think"><summary>${icons.chevron}<span>Voir les outils (${server.tools.length})</span></summary>
+        <div class="think-body">${server.tools.map((tool) => `<div><code>${esc(tool.name)}</code></div>`).join("")}</div></details>` : ""}
+    </div>`);
+    const ref = { scope: server.scope, name: server.name, workspacePath: state.session?.workspace_path || null };
+    card.querySelector(".switch").onchange = async (event) => {
+      state.boot = await invoke("toggle_mcp", { target: { ...ref, enabled: event.target.checked } });
+      render();
+    };
+    card.querySelector("[data-test]").onclick = async () => {
+      const status = await invoke("test_mcp", { target: ref });
+      state.error = status.error || "";
+      state.boot = await invoke("bootstrap");
+      render();
+    };
+    card.querySelector("[data-rm]").onclick = async () => {
+      state.boot = await invoke("remove_mcp", { target: ref });
+      render();
+    };
+    frag.append(card);
+  }
+
+  const addCard = $(`<div class="card">
+    <span class="card-title">Ajouter un serveur MCP</span>
+    <div class="grid-2">
+      <label class="field-label">Nom<input class="field" id="mcp-name" placeholder="ex. filesystem"></label>
+      <label class="field-label">Portée<select class="select-field" id="mcp-scope"><option value="global">Global</option><option value="workspace">Dossier courant</option></select></label>
+      <label class="field-label">Transport<select class="select-field" id="mcp-transport"><option value="stdio">stdio (local)</option><option value="http">Streamable HTTP / SSE</option></select></label>
+      <label class="field-label">Commande (stdio)<input class="field" id="mcp-command" placeholder="npx"></label>
+      <label class="field-label">Arguments (un par ligne)<textarea class="area-field" id="mcp-args" style="min-height:54px"></textarea></label>
+      <label class="field-label">URL (HTTP / SSE)<input class="field" id="mcp-url" placeholder="http://127.0.0.1:…"></label>
+    </div>
+    <label class="field-label">En-têtes HTTP (Nom: valeur, un par ligne)<textarea class="area-field" id="mcp-headers" style="min-height:48px"></textarea></label>
+    <div class="actions-row"><button class="btn btn-primary" id="mcp-add">${esc(labels.save)}</button></div>
+  </div>`);
+  addCard.querySelector("#mcp-add").onclick = async () => {
+    const headers = {};
+    for (const line of value("#mcp-headers").split("\n")) {
+      const [name, ...rest] = line.split(":");
+      if (name && rest.length) headers[name.trim()] = rest.join(":").trim();
+    }
+    state.boot = await invoke("save_mcp", {
+      input: {
+        scope: value("#mcp-scope"),
+        name: value("#mcp-name"),
+        transport: value("#mcp-transport"),
+        command: value("#mcp-command"),
+        args: value("#mcp-args").split("\n").map((line) => line.trim()).filter(Boolean),
+        env: {},
+        url: value("#mcp-url"),
+        headers,
+        enabled: true,
+        workspacePath: state.session?.workspace_path || null,
+      },
+    });
+    render();
+  };
+  frag.append(addCard);
+  return frag;
+}
+
+function linkPanel(labels) {
+  const g = state.boot.gateway;
+  const c = state.boot.claude;
+  const u = state.boot.cursor;
+  const frag = document.createDocumentFragment();
+
+  const lfCard = $(`<div class="card">
+    <div class="card-head">
+      <span class="card-title">LightFrame</span>
+      <span class="status-tag ${g.lightframe_ready ? "ok" : "warn"}">${g.lightframe_ready ? "Prêt pour le scan" : "Port manuel"}</span>
+    </div>
+    <p class="muted">${esc(g.note)}</p>
+    <div class="copy-row">
+      <input class="field" readonly value="${esc(g.url)}">
+      <button class="btn btn-secondary btn-sm" id="copy-gw">${esc(labels.copy)}</button>
+    </div>
+    <label class="switch-row">
+      <span>Autoriser <code>127.0.0.1</code> sans clé API</span>
+      <input class="switch" type="checkbox" id="loopback" ${g.allow_loopback_without_key ? "checked" : ""}>
+    </label>
+    <div class="grid-2">
+      <label class="field-label">Port annoncé (0 = auto)<input class="field" id="announced" type="number" value="${g.announced_port || 0}"></label>
+    </div>
+    <div class="actions-row"><button class="btn btn-primary btn-sm" id="save-gw">${esc(labels.save)}</button></div>
+  </div>`);
+  lfCard.querySelector("#copy-gw").onclick = (event) => copyText(g.url, event.currentTarget);
+  lfCard.querySelector("#save-gw").onclick = async () => {
+    state.boot = await invoke("set_gateway", {
+      form: {
+        allowLoopbackWithoutKey: lfCard.querySelector("#loopback").checked,
+        announcedPort: Number(value("#announced")) || 0,
+      },
+    });
+    render();
+  };
+
+  const claudeCard = $(`<div class="card">
+    <div class="card-head">
+      <span class="card-title">Claude Code</span>
+      <span class="status-tag ${c.connected ? "ok" : ""}">${c.connected ? "Connecté" : "Cloud par défaut"}</span>
+    </div>
+    <label class="switch-row">
+      <span>Connecter Claude Code à Velox (sauvegarde et restaure votre config)</span>
+      <input class="switch" type="checkbox" id="claude" ${c.connected ? "checked" : ""}>
+    </label>
+    <p class="muted">${esc(c.settings_path)}</p>
+    <div class="copy-row">
+      <input class="field" readonly value="${esc(c.session_command)}">
+      <button class="btn btn-secondary btn-sm" id="copy-claude">${esc(labels.copy)}</button>
+    </div>
+  </div>`);
+  claudeCard.querySelector("#claude").onchange = async (event) => {
+    state.boot = await invoke(event.target.checked ? "connect_claude" : "disconnect_claude");
+    render();
+  };
+  claudeCard.querySelector("#copy-claude").onclick = (event) => copyText(c.session_command, event.currentTarget);
+
+  const cursorCard = $(`<div class="card">
+    <div class="card-head">
+      <span class="card-title">Cursor</span>
+      <span class="status-tag ${u.running ? "ok" : (u.cloudflared_installed ? "" : "warn")}">
+        ${u.running ? "Tunnel actif" : (u.cloudflared_installed ? "cloudflared prêt" : "cloudflared manquant")}
+      </span>
+    </div>
+    <p class="muted">Les serveurs de Cursor ne peuvent pas joindre localhost : ils exigent une URL HTTPS publique protégée par jeton Bearer.</p>
+    ${u.cloudflared_installed ? "" : `<a href="${esc(u.download_url)}" id="cf-link" class="muted">${esc(u.download_url)}</a>`}
+    <label class="switch-row">
+      <span>Activer le tunnel HTTPS pour Cursor</span>
+      <input class="switch" type="checkbox" id="tunnel" ${u.running ? "checked" : ""}>
+    </label>
+    <label class="field-label">Override OpenAI Base URL
+      <div class="copy-row">
+        <input class="field" readonly value="${esc(u.openai_base)}">
+        <button class="btn btn-secondary btn-sm" id="copy-base">${esc(labels.copy)}</button>
+      </div>
+    </label>
+    <label class="field-label">OpenAI API Key (Bearer obligatoire)
+      <div class="copy-row">
+        <input class="field" readonly value="${esc(u.token)}">
+        <button class="btn btn-secondary btn-sm" id="copy-key">${esc(labels.copy)}</button>
+      </div>
+    </label>
+    <label class="field-label">Model ID
+      <div class="copy-row">
+        <input class="field" readonly value="${esc(u.model)}">
+        <button class="btn btn-secondary btn-sm" id="copy-model">${esc(labels.copy)}</button>
+      </div>
+    </label>
+    <div class="grid-2">
+      <label class="field-label">Tunnel nommé Cloudflare<input class="field" id="named-name" value="${esc(u.named_name)}" placeholder="optionnel"></label>
+      <label class="field-label">URL fixe<input class="field" id="named-url" value="${esc(u.named_url)}" placeholder="https://…"></label>
+    </div>
+    <div class="actions-row"><button class="btn btn-secondary btn-sm" id="save-cursor">${esc(labels.save)}</button></div>
+  </div>`);
+  cursorCard.querySelector("#tunnel").onchange = async (event) => {
+    try {
+      state.boot = await invoke(event.target.checked ? "start_cursor_tunnel" : "stop_cursor_tunnel");
+      state.error = "";
+    } catch (error) {
+      state.error = String(error);
+    }
+    render();
+  };
+  cursorCard.querySelector("#copy-base").onclick = (event) => copyText(u.openai_base, event.currentTarget);
+  cursorCard.querySelector("#copy-key").onclick = (event) => copyText(u.token, event.currentTarget);
+  cursorCard.querySelector("#copy-model").onclick = (event) => copyText(u.model, event.currentTarget);
+  cursorCard.querySelector("#save-cursor").onclick = async () => {
+    state.boot = await invoke("save_cursor", { form: { namedUrl: value("#named-url"), namedName: value("#named-name") } });
+    render();
+  };
+  const cfLink = cursorCard.querySelector("#cf-link");
+  if (cfLink) cfLink.onclick = (event) => { event.preventDefault(); window.__TAURI__?.opener?.openUrl?.(u.download_url) || window.open(u.download_url); };
+
+  frag.append(lfCard, claudeCard, cursorCard);
+  return frag;
+}
+
+function generalPanel(labels) {
+  const cfg = state.boot.config;
+  const provider = cfg.web_search_provider || "duckduckgo";
+  const frag = document.createDocumentFragment();
+
+  const card = $(`<div class="card">
+    <div class="grid-2">
+      <label class="field-label">Thème
+        <select class="select-field" id="theme">
+          <option value="light">Clair (Apple)</option>
+          <option value="dark">Sombre</option>
+        </select>
+      </label>
+      <label class="field-label">Langue
+        <select class="select-field" id="lang">
+          <option value="fr">Français</option>
+          <option value="en">English</option>
+        </select>
+      </label>
+      <label class="field-label">Contexte par défaut<input class="field" id="g-ctx" type="number" value="${cfg.context_window || 0}"></label>
+      <label class="field-label">Modèle par défaut<input class="field" id="g-model" value="${esc(pickedModel(state.boot.engine))}"></label>
+    </div>
+    <label class="field-label">Mémoire persistante<textarea class="area-field" id="memory" placeholder="Contexte permanent rappelé à chaque conversation…">${esc(cfg.personal_context || "")}</textarea></label>
+    <label class="switch-row">
+      <span>Lancement au démarrage</span>
+      <input class="switch" type="checkbox" id="autostart" ${cfg.run_in_background ? "checked" : ""}>
+    </label>
+  </div>`);
+  card.querySelector("#theme").value = cfg.theme === "dark" ? "dark" : "light";
+  card.querySelector("#lang").value = cfg.language === "en" ? "en" : "fr";
+
+  const webCard = $(`<div class="card">
+    <div class="card-head">
+      <span class="card-title">Recherche sur Internet</span>
+      <span class="status-tag ${provider === "duckduckgo" || state.boot.web_search_has_key || cfg.web_search_searxng_url ? "ok" : "warn"}">
+        ${esc(provider === "duckduckgo" ? "DuckDuckGo (prêt)" : provider)}
+      </span>
+    </div>
+    <p class="muted">Activez le bouton Web dans la zone de message pour autoriser la recherche en ligne et la lecture de pages publiques.</p>
+    <div class="grid-2">
+      <label class="field-label">Moteur de recherche
+        <select class="select-field" id="ws-provider">
+          <option value="duckduckgo">DuckDuckGo (gratuit, sans clé)</option>
+          <option value="brave">Brave Search API</option>
+          <option value="tavily">Tavily API</option>
+          <option value="searxng">SearXNG (auto-hébergé)</option>
+        </select>
+      </label>
+      <label class="field-label">Clé API (Brave / Tavily)
+        <input class="field" id="ws-key" type="password" placeholder="${state.boot.web_search_has_key ? "clé enregistrée (laisser vide pour conserver)" : "optionnelle pour DuckDuckGo"}">
+      </label>
+      <label class="field-label">URL SearXNG
+        <input class="field" id="ws-searxng" value="${esc(cfg.web_search_searxng_url || "")}" placeholder="http://127.0.0.1:8888">
+      </label>
+    </div>
+    <label class="switch-row">
+      <span>Activer la recherche Web par défaut</span>
+      <input class="switch" type="checkbox" id="ws-default" ${cfg.web_search_default ? "checked" : ""}>
+    </label>
+    ${state.webTestMsg ? `<p class="muted">${esc(state.webTestMsg)}</p>` : ""}
+    <div class="actions-row">
+      <button class="btn btn-primary" id="save-general">${esc(labels.save)}</button>
+      <button class="btn btn-secondary" id="test-web">${esc(labels.test)}</button>
+    </div>
+  </div>`);
+  webCard.querySelector("#ws-provider").value = provider;
+
+  const saveAll = async () => {
+    const wsDefault = webCard.querySelector("#ws-default").checked;
+    state.boot = await invoke("save_general", {
+      form: {
+        theme: value("#theme"),
+        language: value("#lang"),
+        memory: value("#memory"),
+        autostart: card.querySelector("#autostart").checked,
+        contextWindow: Number(value("#g-ctx")) || 0,
+        selectedModelId: value("#g-model"),
+        webSearchDefault: wsDefault,
+        webSearchProvider: value("#ws-provider"),
+        webSearchApiKey: value("#ws-key") || null,
+        webSearchSearxngUrl: value("#ws-searxng"),
+      },
+    });
+    state.webSearch = wsDefault;
+    applyTheme();
+    render();
+  };
+
+  webCard.querySelector("#save-general").onclick = saveAll;
+  webCard.querySelector("#test-web").onclick = async () => {
+    await saveAll();
+    const res = await invoke("test_web_search");
+    state.webTestMsg = res.message;
+    render();
+  };
+
+  frag.append(card, webCard);
+  return frag;
+}
+
+function value(selector) {
+  return document.querySelector(selector)?.value || "";
+}
+
+function autoResize(el) {
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+}
+
+function wire() {
+  document.getElementById("fold")?.addEventListener("click", () => { state.collapsed = true; render(); });
+  document.getElementById("unfold")?.addEventListener("click", () => { state.collapsed = false; render(); });
+  document.getElementById("open-settings")?.addEventListener("click", () => { state.settings = true; render(); });
+  document.getElementById("status-settings")?.addEventListener("click", () => { state.tab = "engine"; state.settings = true; render(); });
+  document.getElementById("new-chat")?.addEventListener("click", async () => openSession(await invoke("create_session", { projectId: null })));
+  document.getElementById("search")?.addEventListener("input", (event) => { state.query = event.target.value; render(); });
+  document.getElementById("add-project")?.addEventListener("click", async () => {
+    const path = await invoke("pick_folder");
+    if (!path) return;
+    const defaultName = path.split(/[/\\]/).filter(Boolean).pop() || "Projet";
+    const name = prompt("Nom du projet", defaultName) || defaultName;
+    const instructions = prompt("Instructions (optionnel)", "") || "";
+    await invoke("create_project_cmd", { project: { name, instructions, workspacePath: path } });
+    await boot(false);
+  });
+  document.getElementById("folder")?.addEventListener("click", async () => {
+    if (!state.session) state.session = await invoke("create_session", { projectId: null });
+    const path = await invoke("pick_folder");
+    if (!path) return;
+    state.session = await invoke("set_workspace", { sessionId: state.session.id, path });
+    await boot(false);
+  });
+  document.getElementById("diffs")?.addEventListener("click", () => { state.diffs = !state.diffs; render(); });
+  document.getElementById("attach")?.addEventListener("click", async () => {
+    const doc = await invoke("import_attachment");
+    if (!doc) return;
+    state.attachments.push(doc);
+    render();
+  });
+  document.getElementById("web-toggle")?.addEventListener("click", () => {
+    state.webSearch = !state.webSearch;
+    render();
+  });
+  document.getElementById("messages")?.addEventListener("click", (event) => {
+    const link = event.target.closest?.("a[data-external-link]");
+    if (!link) return;
+    event.preventDefault();
+    const url = link.getAttribute("data-external-link");
+    if (url) {
+      window.__TAURI__?.opener?.openUrl?.(url) || window.open(url, "_blank", "noopener,noreferrer");
+    }
+  });
+  document.getElementById("model")?.addEventListener("change", async (event) => {
+    if (!event.target.value) return;
+    state.boot = await invoke("save_general", {
+      form: {
+        theme: state.boot.config.theme,
+        language: state.boot.config.language,
+        memory: state.boot.config.personal_context,
+        autostart: state.boot.config.run_in_background,
+        contextWindow: state.boot.config.context_window,
+        selectedModelId: event.target.value,
+      },
+    });
+    render();
+  });
+
+  const promptEl = document.getElementById("prompt");
+  if (promptEl) {
+    autoResize(promptEl);
+    promptEl.addEventListener("input", () => {
+      state.draft = promptEl.value;
+      autoResize(promptEl);
+    });
+    promptEl.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        document.getElementById("composer")?.requestSubmit();
+      }
+    });
+  }
+
+  document.getElementById("composer")?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (state.streaming) { await invoke("stop_generation"); return; }
+    const promptText = state.draft.trim();
+    if (!promptText) return;
+    if (!state.session) state.session = await invoke("create_session", { projectId: null });
+    state.draft = "";
+    state.streaming = true;
+    state.live = "";
+    state.thinking = "";
+    state.tools = [];
+    state.error = "";
+    render();
+    try {
+      state.session = await invoke("send_message", {
+        input: {
+          sessionId: state.session.id,
+          prompt: promptText,
+          attachments: state.attachments,
+          webSearchEnabled: Boolean(state.webSearch),
+        },
+      });
+      state.attachments = [];
+      await boot(false);
+    } catch (error) {
+      state.error = String(error);
+    } finally {
+      state.streaming = false;
+      state.approval = null;
+      render();
+    }
+  });
+}
+
+function openSession(session) {
+  state.session = session;
+  state.live = "";
+  state.streaming = false;
+  state.diffs = false;
+  render();
+}
+
+async function mainStart() {
+  if (!window.__TAURI__) {
+    document.getElementById("app").textContent = "Ouvre Velox dans sa fenêtre, pas dans un navigateur.";
+    return;
+  }
+  await window.__TAURI__.event.listen("velox://agent", (event) => {
+    const data = event.payload;
+    if (data.type === "thinking_delta") state.thinking += data.text;
+    if (data.type === "content_delta") state.live += data.text;
+    if (data.type === "tool_call_result") state.tools.push({ name: data.name, result: data.result });
+    if (data.type === "approval_required") state.approval = data;
+    if (data.type === "turn_finished") {
+      const tps = data.tokens_per_sec ? `${data.tokens_per_sec.toFixed(1)} tok/s` : "";
+      state.stats = [tps, data.prompt_tokens ? `${data.prompt_tokens} in` : "", data.completion_tokens ? `${data.completion_tokens} out` : ""]
+        .filter(Boolean)
+        .join(" · ");
+    }
+    if (state.streaming) updateLiveBubble();
+  });
+  await boot(false);
+}
+
+mainStart().catch((error) => {
+  document.getElementById("app").textContent = String(error);
+});

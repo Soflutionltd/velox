@@ -1,45 +1,13 @@
 # Velox Desktop
 
-Cross-platform desktop controller for the Velox inference server.
+Local, visual desktop app for Velox. The window is the whole interface: chat, folder, diffs, engines, MCP and the LightFrame / Claude Code / Cursor bridges. The core is Rust. The UI is HTML, CSS and JavaScript, with no npm install and no Electron.
 
-## What it does
-
-- Starts, stops and restarts a local `velox serve` process.
-- Shows server state, PID, uptime and process logs.
-- Opens the local OpenAI-compatible API endpoint.
-- Provides a system tray/menu bar entry on supported platforms.
-
-## Development
+Engines: oMLX on macOS when `~/.omlx/settings.json` exists, the Velox binary, an already installed llama-server, or an external OpenAI-compatible URL. Nothing is downloaded on first launch.
 
 ```bash
 cd apps/desktop
-npm install
-npm run tauri:dev
+cargo build --bin velox-desktop
+./src-tauri/target/debug/velox-desktop
 ```
 
-By default, the app resolves the server binary in this order:
-
-1. `VELOX_BIN`
-2. `../../../target/release/velox`
-3. `../../../target/debug/velox`
-4. `velox` from `PATH`
-
-For local development:
-
-```bash
-cargo build --release
-cd apps/desktop
-VELOX_BIN=../../target/release/velox npm run tauri:dev
-```
-
-## Production Build
-
-```bash
-cd apps/desktop
-npm run tauri:build
-```
-
-On macOS this produces:
-
-- `src-tauri/target/release/bundle/macos/Velox.app`
-- `src-tauri/target/release/bundle/dmg/Velox_0.1.0_aarch64.dmg`
+The MIT license of keel-desktop is kept in `LICENSE`. See `NOTICE`.
