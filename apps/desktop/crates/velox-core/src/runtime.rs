@@ -597,9 +597,6 @@ pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    if let Some(bundled) = bundled_engine("llama-server") {
-        return Some(bundled);
-    }
     if let Ok(path_var) = std::env::var("PATH") {
         let bin_name = if cfg!(target_os = "windows") {
             "llama-server.exe"
@@ -644,7 +641,7 @@ fn sleeps_when_idle(bin: &Path) -> bool {
         .is_ok_and(|help| String::from_utf8_lossy(&help.stdout).contains("--sleep-idle-seconds"))
 }
 
-/// An engine shipped inside `Velox.app`: `velox` for MLX models, `llama-server` for GGUF files.
+/// An engine shipped inside `Velox.app`.
 fn bundled_engine(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let contents = exe.parent()?.parent()?;
@@ -663,7 +660,12 @@ pub fn default_velox_model_dir() -> PathBuf {
 }
 
 pub fn has_model_folder(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|entry| entry.path().is_dir()))
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_dir() || path.extension().is_some_and(|extension| extension == "gguf")
+        })
+    })
 }
 
 /// Locates the Velox inference binary from an explicit path, `VELOX_BIN`, the app itself,

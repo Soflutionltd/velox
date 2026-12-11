@@ -322,36 +322,20 @@ fn velox_model_dir(cfg: &DesktopConfig) -> PathBuf {
         .unwrap_or_else(default_velox_model_dir)
 }
 
-/// GGUF files this app can open: those of `~/.velox/gguf`, of the model folder, and the one
-/// named in Settings.
-fn local_ggufs(cfg: &DesktopConfig) -> Vec<PathBuf> {
-    if find_llama_server(cfg.llama_server_path.as_deref()).is_none() {
-        return Vec::new();
-    }
-    let own = dirs::home_dir().map(|home| home.join(".velox/gguf"));
-    let mut files: Vec<PathBuf> = own
-        .into_iter()
-        .chain([velox_model_dir(cfg)])
-        .flat_map(|dir| scan_local_ggufs_in_dir(&dir, 3))
-        .collect();
-    let named = cfg.llama_model_path.as_deref().map(Path::new);
-    files.extend(named.and_then(|path| resolve_gguf(path).ok()));
-    files.sort();
-    files.dedup();
-    files
-}
-
-/// Folders holding an MLX model, named as the Velox engine names them.
-fn local_mlx_models(cfg: &DesktopConfig) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(velox_model_dir(cfg)) else {
+/// Models of the Velox engine: MLX folders and GGUF files, named as the engine names them.
+fn local_models(cfg: &DesktopConfig) -> Vec<String> {
+    let dir = velox_model_dir(cfg);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
         .flatten()
         .filter(|entry| entry.path().join("config.json").is_file())
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .chain(scan_local_ggufs_in_dir(&dir, 3).iter().map(|path| gguf_model_name(path)))
         .collect();
     names.sort();
+    names.dedup();
     names
 }
 
@@ -359,31 +343,15 @@ fn runs_local_engine(mode: Option<EngineMode>) -> bool {
     matches!(mode, Some(EngineMode::VeloxNative | EngineMode::LlamaServer))
 }
 
-/// Keeps the chosen model. On this computer the format of the model decides of the engine.
+/// Keeps the chosen model of the active engine.
 fn pick_model(cfg: &mut DesktopConfig, model: &str) {
     let Some(model) = nonempty(model) else { return };
-    let mode = chosen_mode(cfg);
-    if mode == Some(EngineMode::External) {
-        cfg.external_model_name = Some(model);
-        return;
+    match chosen_mode(cfg) {
+        // Its model is the GGUF file chosen in Settings.
+        Some(EngineMode::LlamaServer) => {}
+        Some(EngineMode::External) => cfg.external_model_name = Some(model),
+        _ => cfg.selected_model_id = model,
     }
-    if runs_local_engine(mode) {
-        let gguf = local_ggufs(cfg)
-            .into_iter()
-            .find(|path| gguf_model_name(path) == model);
-        if let Some(path) = gguf {
-            cfg.engine_mode = EngineMode::LlamaServer.as_config().into();
-            cfg.llama_model_path = Some(path.to_string_lossy().into_owned());
-            return;
-        }
-    }
-    if mode == Some(EngineMode::LlamaServer) {
-        if !local_mlx_models(cfg).contains(&model) {
-            return;
-        }
-        cfg.engine_mode = EngineMode::VeloxNative.as_config().into();
-    }
-    cfg.selected_model_id = model;
 }
 
 /// What forces the local engine to start again when it changes.
@@ -449,11 +417,9 @@ async fn engine_view(state: &AppState) -> EngineView {
     } else {
         model_on_server(&preferred, &models)
     };
-    if runs_local_engine(mode) {
-        if mode == Some(EngineMode::LlamaServer) {
-            models = local_mlx_models(&cfg);
-        }
-        models.extend(local_ggufs(&cfg).iter().map(|path| gguf_model_name(path)));
+    // Asleep, the engine still knows the models of its folder.
+    if mode == Some(EngineMode::VeloxNative) && models.is_empty() {
+        models = local_models(&cfg);
     }
     EngineView {
         mode: mode.map(|m| m.as_config().to_string()).unwrap_or_else(|| "none".into()),
