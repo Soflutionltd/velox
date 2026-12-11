@@ -1,0 +1,17 @@
+{
+  "bundle": {
+    "createUpdaterArtifacts": true,
+    "resources": {
+      "engine/velox": "engine/velox",
+      "engine/mlx.metallib": "engine/mlx.metallib",
+      "../../../LICENSE": "licenses/velox-LICENSE",
+      "../../../NOTICE": "licenses/velox-NOTICE",
+      "../../../vendor/mlx-quantized/LICENSE": "licenses/mlx-LICENSE",
+      "../LICENSE": "licenses/desktop-LICENSE",
+      "../NOTICE": "licenses/desktop-NOTICE"
+    },
+    "macOS": {
+      "signingIdentity": "Developer ID Application: Soflution ltd (TB8CC687M3)"
+    }
+  }
+}

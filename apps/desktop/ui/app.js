@@ -1,4 +1,5 @@
 import { renderMarkdown } from "./markdown.js";
+import { showUpdate, showUpdateProgress } from "./update.js";
 
 const icons = {
   sidebar: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>`,
@@ -65,6 +66,19 @@ const dict = {
     webSearchOff: "Activer la recherche sur Internet",
     noDiffs: "Aucune modification en attente.",
     none: "Aucun moteur ne répond. Vérifiez vos réglages dans Moteur et modèles.",
+    cancel: "Annuler",
+    directEdits: "Modifs directes",
+    directEditsOn: "Velox modifie vos fichiers sans attendre votre validation",
+    directEditsOff: "Velox vous montre chaque modification, vous acceptez ou refusez",
+    thinking: "Réflexion en cours…",
+    loadingModel: "Velox réfléchit… La première question charge le modèle, comptez une dizaine de secondes.",
+    newTitle: "Nouveau titre",
+    projectName: "Nom du projet",
+    projectInstructions: "Instructions (facultatif)",
+    askShell: "Lancer cette commande dans votre dossier ?",
+    askWeb: "Chercher sur Internet ?",
+    askUrl: "Lire cette page ?",
+    askTool: "Utiliser l'outil",
   },
   en: {
     newChat: "New chat",
@@ -107,6 +121,19 @@ const dict = {
     webSearchOff: "Enable web search",
     noDiffs: "No pending edits.",
     none: "No engine reachable. Check Engine & models.",
+    cancel: "Cancel",
+    directEdits: "Direct edits",
+    directEditsOn: "Velox changes your files without waiting for your review",
+    directEditsOff: "Velox shows you each change, you accept or reject it",
+    thinking: "Thinking…",
+    loadingModel: "Velox is thinking… The first question loads the model, allow about ten seconds.",
+    newTitle: "New title",
+    projectName: "Project name",
+    projectInstructions: "Instructions (optional)",
+    askShell: "Run this command in your folder?",
+    askWeb: "Search the web?",
+    askUrl: "Read this page?",
+    askTool: "Use the tool",
   },
 };
 
@@ -150,6 +177,49 @@ async function copyText(value, button) {
   }
 }
 
+/** Reading the model from disk takes several seconds: it starts as soon as the person types. */
+let modelWarmedAt = -Infinity;
+function warmModel() {
+  const recently = performance.now() - modelWarmedAt < 10 * 60 * 1000;
+  if (recently || state.streaming || !["velox", "llama"].includes(state.boot?.engine.mode)) return;
+  modelWarmedAt = performance.now();
+  invoke("warm_model", { model: pickedModel(state.boot.engine) }).catch((error) => {
+    modelWarmedAt = -Infinity;
+    console.error("Model warm-up failed", error);
+  });
+}
+
+/** The system web view has no `prompt()`: asks for a text in a sheet, null when cancelled. */
+function askText(label, initial = "") {
+  return new Promise((resolve) => {
+    const scrim = $(`<div class="settings-scrim">
+      <form class="ask-sheet" role="dialog" aria-modal="true" aria-label="${esc(label)}">
+        <label class="field-label">${esc(label)}<input class="field" value="${esc(initial)}"></label>
+        <div class="actions-row">
+          <button class="btn btn-primary" type="submit">OK</button>
+          <button class="btn btn-ghost" type="button" data-cancel>${esc(t().cancel)}</button>
+        </div>
+      </form>
+    </div>`);
+    const input = scrim.querySelector("input");
+    const close = (answer) => { scrim.remove(); resolve(answer); };
+    scrim.querySelector("form").onsubmit = (event) => { event.preventDefault(); close(input.value.trim()); };
+    scrim.querySelector("[data-cancel]").onclick = () => close(null);
+    scrim.onkeydown = (event) => { if (event.key === "Escape") close(null); };
+    document.body.append(scrim);
+    input.select();
+  });
+}
+
+/** What the agent asks to do, in the language of the window. */
+function approvalText(approval, labels) {
+  const args = approval.arguments || {};
+  if (approval.tool === "run_shell") return [labels.askShell, args.command];
+  if (approval.tool === "web_search") return [labels.askWeb, args.query];
+  if (approval.tool === "read_url") return [labels.askUrl, args.url];
+  return [`${labels.askTool} ${approval.tool.replace(/^mcp_/, "").replace("_", " : ")} ?`, JSON.stringify(args, null, 2)];
+}
+
 function pendingEdits() {
   return (state.session?.staged_edits || []).filter((edit) => edit.status === "pending");
 }
@@ -159,15 +229,22 @@ function applyTheme() {
   document.documentElement.lang = state.boot?.config?.language === "en" ? "en" : "fr";
 }
 
+/** llama-server only starts with the first question: until then it is at rest, not offline. */
+function engineReady(engine) {
+  return engine.reachable || (engine.mode === "llama" && Boolean(engine.model) && !engine.error);
+}
+
+function waitingText(labels) {
+  const firstQuestion = (state.session?.messages.length ?? 0) <= 1;
+  return ["velox", "llama"].includes(state.boot.engine.mode) && firstQuestion ? labels.loadingModel : labels.thinking;
+}
+
 function activeModels(engine) {
   return engine.models?.length ? engine.models : (engine.model ? [engine.model] : []);
 }
 
 function pickedModel(engine) {
-  const models = activeModels(engine);
-  const wanted = state.boot?.config?.selected_model_id;
-  if (wanted && models.includes(wanted)) return wanted;
-  return engine.model || models[0] || "";
+  return engine.model || activeModels(engine)[0] || "";
 }
 
 async function boot(openSettings) {
@@ -262,8 +339,8 @@ function sidebar(labels, sessions, engine) {
     </div>
     <div class="side-foot">
       <button class="status-pill" id="status-settings" title="${esc(labels.engine)}">
-        <i class="dot ${engine.reachable ? "on" : ""}"></i>
-        <span>${esc(engine.reachable ? labels.localReady : labels.offline)}</span>
+        <i class="dot ${engineReady(engine) ? "on" : ""}"></i>
+        <span>${esc(engineReady(engine) ? labels.localReady : labels.offline)}</span>
       </button>
       <button class="settings-trigger" id="open-settings">${icons.settings}<span>${esc(labels.settings)}</span></button>
     </div>`;
@@ -294,7 +371,7 @@ function sidebar(labels, sessions, engine) {
     </div>`);
     actions.querySelector("[data-rename]").onclick = async (event) => {
       event.stopPropagation();
-      const title = prompt("Nouveau titre", item.title);
+      const title = await askText(labels.newTitle, item.title);
       if (title) { await invoke("rename_session", { id: item.id, title }); await boot(false); }
     };
     actions.querySelector("[data-del]").onclick = async (event) => {
@@ -316,6 +393,7 @@ function main(labels, engine) {
   const title = state.session?.title || labels.newChat;
   const currentModel = pickedModel(engine);
 
+  const directEdits = Boolean(state.boot?.config?.auto_apply_edits);
   node.innerHTML = `
     <header class="chat-head">
       <div class="head-left">
@@ -346,6 +424,9 @@ function main(labels, engine) {
               <button type="button" class="web-toggle ${state.webSearch ? "active" : ""}" id="web-toggle" aria-pressed="${state.webSearch ? "true" : "false"}" title="${esc(state.webSearch ? labels.webSearchOn : labels.webSearchOff)}">
                 ${icons.globe}<span>${esc(labels.webSearch)}</span>
               </button>
+              <button type="button" class="web-toggle ${directEdits ? "active" : ""}" id="direct-edits" aria-pressed="${directEdits}" title="${esc(directEdits ? labels.directEditsOn : labels.directEditsOff)}">
+                ${icons.edit}<span>${esc(labels.directEdits)}</span>
+              </button>
             </div>
             <div class="composer-right">
               <select class="model-select" id="model" aria-label="${esc(labels.model)}"></select>
@@ -357,7 +438,7 @@ function main(labels, engine) {
         </form>
         <div class="composer-foot">
           <span class="foot-host">${icons.laptop}<span>${esc(folder || labels.thisMac)}</span>${state.webSearch ? `<span class="foot-web">· ${icons.globe} ${esc(labels.webSearchOn)}</span>` : ""}</span>
-          <span>${esc(state.stats || (engine.reachable ? currentModel : labels.offline))}</span>
+          <span>${esc(state.stats || (engineReady(engine) ? currentModel : labels.offline))}</span>
         </div>
       </div>
     </div>`;
@@ -394,7 +475,7 @@ function main(labels, engine) {
     box.append($(`<div class="empty-state">
       <div class="empty-mark">V</div>
       <h1>${esc(labels.emptyTitle)}</h1>
-      <p>${esc(engine.reachable ? labels.emptySub : labels.emptyOffline)}</p>
+      <p>${esc(engineReady(engine) ? labels.emptySub : labels.emptyOffline)}</p>
     </div>`));
   }
   for (const message of msgs) box.append(messageNode(message, labels));
@@ -424,7 +505,7 @@ function messageNode(message, labels, live = false) {
   }
   const body = document.createElement("div");
   body.className = "msg-body";
-  body.innerHTML = renderMarkdown(message.content || (live ? "…" : ""));
+  body.innerHTML = renderMarkdown(message.content || (live && !message.thinking ? waitingText(labels) : ""));
   node.append(body);
 
   for (const tool of message.tool_calls || []) {
@@ -435,8 +516,10 @@ function messageNode(message, labels, live = false) {
   }
 
   if (state.approval && live) {
+    const [question, detail] = approvalText(state.approval, labels);
     const card = $(`<div class="approval">
-      <div class="approval-title">${esc(state.approval.summary)}</div>
+      <div class="approval-title">${esc(question)}</div>
+      <pre class="approval-detail">${esc(detail || "")}</pre>
       <div class="approval-actions">
         <button class="btn btn-primary btn-sm" data-dec="allow_once">${esc(labels.allowOnce)}</button>
         <button class="btn btn-secondary btn-sm" data-dec="allow_always">${esc(labels.allowChat)}</button>
@@ -458,14 +541,10 @@ function messageNode(message, labels, live = false) {
 }
 
 function decorateCode(root) {
-  root.querySelectorAll("pre").forEach((pre) => {
-    if (pre.querySelector(".code-bar")) return;
-    const code = pre.querySelector("code");
-    const raw = (code || pre).innerText;
-    const langMatch = code?.className?.match(/language-([a-z0-9_+-]+)/i);
-    const bar = $(`<div class="code-bar"><span>${esc(langMatch ? langMatch[1] : "code")}</span><button type="button" class="copy-code">${esc(t().copy)}</button></div>`);
-    bar.querySelector("button").onclick = (event) => copyText(raw, event.currentTarget);
-    pre.prepend(bar);
+  root.querySelectorAll(".code-block").forEach((block) => {
+    const button = block.querySelector("[data-copy-code]");
+    button.textContent = t().copy;
+    button.onclick = () => copyText(block.querySelector("code").innerText, button);
   });
 }
 
@@ -569,6 +648,7 @@ function enginePanel(labels) {
       <button class="btn btn-secondary" id="restart-engine">${esc(labels.restart)}</button>
       <button class="btn btn-ghost" id="test-engine">${esc(labels.test)}</button>
     </div>
+    <p class="foot-error" id="engine-problem" role="alert"></p>
   </div>`);
 
   const modes = [
@@ -604,10 +684,22 @@ function enginePanel(labels) {
     ${engine.log_tail ? `<pre class="log-box">${esc(engine.log_tail)}</pre>` : ""}
   </div>`);
 
-  statusCard.querySelector("#save-engine").onclick = () => saveEngine(false);
-  statusCard.querySelector("#start-engine").onclick = async () => { await saveEngine(true); state.boot = await invoke("start_engine"); render(); };
-  statusCard.querySelector("#stop-engine").onclick = async () => { state.boot = await invoke("stop_engine"); render(); };
-  statusCard.querySelector("#restart-engine").onclick = async () => { state.boot = await invoke("restart_engine"); render(); };
+  const problem = statusCard.querySelector("#engine-problem");
+  const onEngineButton = (id, action) => {
+    statusCard.querySelector(id).onclick = async () => {
+      problem.textContent = "";
+      try {
+        await action();
+        render();
+      } catch (error) {
+        problem.textContent = String(error);
+      }
+    };
+  };
+  onEngineButton("#save-engine", saveEngine);
+  onEngineButton("#start-engine", async () => { await saveEngine(); state.boot = await invoke("start_engine"); });
+  onEngineButton("#stop-engine", async () => { state.boot = await invoke("stop_engine"); });
+  onEngineButton("#restart-engine", async () => { state.boot = await invoke("restart_engine"); });
   statusCard.querySelector("#test-engine").onclick = async () => {
     const result = await invoke("test_engine");
     state.error = result.ok ? "" : result.message;
@@ -615,15 +707,75 @@ function enginePanel(labels) {
     render();
   };
 
-  frag.append(statusCard, configCard);
+  frag.append(statusCard, providerCard(cfg), configCard);
   return frag;
+}
+
+const providers = [
+  ["OpenRouter", "https://openrouter.ai/api/v1"],
+  ["Mistral", "https://api.mistral.ai/v1"],
+  ["Groq", "https://api.groq.com/openai/v1"],
+  ["DeepSeek", "https://api.deepseek.com/v1"],
+];
+
+/** Online providers: choose a service, paste its key, then pick one of its models. */
+function providerCard(cfg) {
+  const current = cfg.external_base_url || providers[0][1];
+  const known = providers.some(([, url]) => url === current);
+  const card = $(`<div class="card">
+    <div class="card-head">
+      <span class="card-title">Modèles en ligne (clé API)</span>
+      ${cfg.engine_mode === "external" ? `<span class="status-tag ok">${esc(cfg.external_model_name || "")}</span>` : ""}
+    </div>
+    <p class="muted">OpenRouter donne accès à des centaines de modèles avec une seule clé. Vos messages et les fichiers lus par l'agent partent alors chez ce service, qui peut facturer. Avec le moteur Velox, rien ne quitte votre Mac.</p>
+    <div class="grid-2">
+      <label class="field-label">Service<select class="select-field" id="pv-service">
+        ${providers.map(([name, url]) => `<option value="${esc(url)}" ${url === current ? "selected" : ""}>${esc(name)}</option>`).join("")}
+        <option value="" ${known ? "" : "selected"}>Autre adresse</option>
+      </select></label>
+      <label class="field-label">Clé API<input class="field" id="pv-key" type="password" autocomplete="off" placeholder="laisser vide si déjà enregistrée"></label>
+      <label class="field-label ${known ? "hidden" : ""}" id="pv-url-row">Adresse<input class="field" id="pv-url" value="${esc(known ? "" : current)}" placeholder="https://…/v1"></label>
+      <label class="field-label">Modèle<input class="field" id="pv-model" list="pv-models" value="${esc(cfg.external_model_name || "")}" placeholder="chargez la liste, puis tapez un nom"></label>
+    </div>
+    <datalist id="pv-models"></datalist>
+    <div class="actions-row">
+      <button class="btn btn-secondary" id="pv-list">Charger la liste des modèles</button>
+      <button class="btn btn-primary" id="pv-use">Utiliser ce modèle</button>
+    </div>
+    <p class="muted" id="pv-status" role="status"></p>
+  </div>`);
+  const field = (id) => card.querySelector(id);
+  const status = field("#pv-status");
+  const address = () => field("#pv-service").value || field("#pv-url").value;
+  const attempt = async (button, action) => {
+    button.disabled = true;
+    status.textContent = "Connexion…";
+    try {
+      await action();
+    } catch (error) {
+      status.textContent = String(error);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  field("#pv-service").onchange = (event) => field("#pv-url-row").classList.toggle("hidden", Boolean(event.target.value));
+  field("#pv-list").onclick = (event) => attempt(event.currentTarget, async () => {
+    const models = await invoke("provider_models", { url: address(), key: field("#pv-key").value });
+    field("#pv-models").innerHTML = models.map((model) => `<option value="${esc(model)}"></option>`).join("");
+    status.textContent = `${models.length} modèles disponibles.`;
+  });
+  field("#pv-use").onclick = (event) => attempt(event.currentTarget, async () => {
+    state.boot = await invoke("use_provider", { url: address(), key: field("#pv-key").value, model: field("#pv-model").value });
+    render();
+  });
+  return card;
 }
 
 function formMode() {
   return document.querySelector("input[name=mode]:checked")?.value || state.boot.config.engine_mode || "auto";
 }
 
-async function saveEngine(quiet) {
+async function saveEngine() {
   state.boot = await invoke("save_engine", {
     form: {
       mode: formMode(),
@@ -640,7 +792,6 @@ async function saveEngine(quiet) {
       selectedModelId: value("#default-model"),
     },
   });
-  if (!quiet) render();
 }
 
 function mcpPanel(labels) {
@@ -975,9 +1126,11 @@ function wire() {
     const path = await invoke("pick_folder");
     if (!path) return;
     const defaultName = path.split(/[/\\]/).filter(Boolean).pop() || "Projet";
-    const name = prompt("Nom du projet", defaultName) || defaultName;
-    const instructions = prompt("Instructions (optionnel)", "") || "";
-    await invoke("create_project_cmd", { project: { name, instructions, workspacePath: path } });
+    const name = await askText(t().projectName, defaultName);
+    if (name === null) return;
+    const instructions = await askText(t().projectInstructions);
+    if (instructions === null) return;
+    await invoke("create_project_cmd", { project: { name: name || defaultName, instructions, workspacePath: path } });
     await boot(false);
   });
   document.getElementById("folder")?.addEventListener("click", async () => {
@@ -996,6 +1149,10 @@ function wire() {
   });
   document.getElementById("web-toggle")?.addEventListener("click", () => {
     state.webSearch = !state.webSearch;
+    render();
+  });
+  document.getElementById("direct-edits")?.addEventListener("click", async () => {
+    state.boot.config.auto_apply_edits = await invoke("set_direct_edits", { enabled: !state.boot.config.auto_apply_edits });
     render();
   });
   document.getElementById("messages")?.addEventListener("click", (event) => {
@@ -1027,6 +1184,7 @@ function wire() {
     autoResize(promptEl);
     promptEl.addEventListener("input", () => {
       state.draft = promptEl.value;
+      warmModel();
       autoResize(promptEl);
     });
     promptEl.addEventListener("keydown", (event) => {
@@ -1049,6 +1207,7 @@ function wire() {
     state.thinking = "";
     state.tools = [];
     state.error = "";
+    state.session.messages.push({ role: "user", content: promptText });
     render();
     try {
       state.session = await invoke("send_message", {
@@ -1098,6 +1257,8 @@ async function mainStart() {
     }
     if (state.streaming) updateLiveBubble();
   });
+  await window.__TAURI__.event.listen("velox://update-available", (event) => showUpdate(event.payload));
+  await window.__TAURI__.event.listen("velox://update-progress", (event) => showUpdateProgress(event.payload));
   await boot(false);
 }
 

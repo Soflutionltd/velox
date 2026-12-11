@@ -313,6 +313,9 @@ impl RuntimeManager {
             .arg("--alias")
             .arg(launch.model_id)
             .arg("--jinja");
+        if sleeps_when_idle(&bin) {
+            command.args(["--sleep-idle-seconds", LLAMA_IDLE_SLEEP_SECONDS]);
+        }
         // Quantize KV cache to Q8_0 for 32K+ context windows so long sessions fit in
         // VRAM/RAM with half the memory footprint and negligible quality loss.
         if launch.context_size >= 32_768 {
@@ -510,6 +513,7 @@ impl RuntimeManager {
         model_dir: &Path,
         port: u16,
         model_id: &str,
+        context_window: u32,
     ) -> Result<RuntimeStatus> {
         if !bin.is_file() {
             bail!("Velox binary not found. Set VELOX_BIN or the path in Settings.");
@@ -532,6 +536,7 @@ impl RuntimeManager {
             .arg(model_dir)
             .arg("--port")
             .arg(self.port.to_string())
+            .args(["--idle-unload-minutes", VELOX_IDLE_UNLOAD_MINUTES])
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         bind_runner_lifetime(&mut command);
@@ -546,6 +551,11 @@ impl RuntimeManager {
         });
         self.active_model_path = Some(model_dir.to_string_lossy().into_owned());
         self.external_backend = Some("velox".into());
+        self.active_context_size = Some(if context_window > 0 {
+            context_window
+        } else {
+            VELOX_CONTEXT_SIZE
+        });
         self.loaded = None;
         let health_url = format!("http://127.0.0.1:{}/health", self.port);
         let client = reqwest::Client::builder()
@@ -615,7 +625,46 @@ pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-/// Locates the Velox inference binary from an explicit path, `VELOX_BIN`, `PATH`, or `target/release/velox`.
+/// Context given to the Velox engine when Settings leave it on automatic.
+const VELOX_CONTEXT_SIZE: u32 = 32_768;
+/// The model uses over 30 GB: it leaves memory when nobody talks to it.
+const VELOX_IDLE_UNLOAD_MINUTES: &str = "15";
+
+const LLAMA_IDLE_SLEEP_SECONDS: &str = "900";
+
+/// Older llama-server builds refuse to start with an option they do not know.
+fn sleeps_when_idle(bin: &Path) -> bool {
+    Command::new(bin)
+        .arg("--help")
+        .as_std_mut()
+        .output()
+        .is_ok_and(|help| String::from_utf8_lossy(&help.stdout).contains("--sleep-idle-seconds"))
+}
+
+/// The engine shipped inside `Velox.app`.
+fn bundled_velox_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let contents = exe.parent()?.parent()?;
+    Some(contents.join("Resources/engine/velox")).filter(|path| path.is_file())
+}
+
+/// Folder of the models when Settings name none: Velox's own, else the one oMLX filled.
+pub fn default_velox_model_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let own = home.join(".velox/models");
+    let shared = home.join(".omlx/models");
+    if !has_model_folder(&own) && has_model_folder(&shared) {
+        return shared;
+    }
+    own
+}
+
+pub fn has_model_folder(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|entry| entry.path().is_dir()))
+}
+
+/// Locates the Velox inference binary from an explicit path, `VELOX_BIN`, the app itself,
+/// `PATH`, or `target/release/velox`.
 pub fn find_velox_bin(explicit: Option<&str>) -> Option<PathBuf> {
     if let Some(path) = explicit.filter(|s| !s.trim().is_empty()) {
         let path = PathBuf::from(path.trim());
@@ -628,6 +677,9 @@ pub fn find_velox_bin(explicit: Option<&str>) -> Option<PathBuf> {
         if path.is_file() {
             return Some(path);
         }
+    }
+    if let Some(path) = bundled_velox_bin() {
+        return Some(path);
     }
     let name = if cfg!(target_os = "windows") {
         "velox.exe"
@@ -670,6 +722,22 @@ pub struct ExternalModelsProbe {
 }
 
 /// Queries `/v1/models` on an OpenAI-compatible server to list available model IDs.
+/// Asks for a single token, so the engine loads the model before the first real question.
+pub async fn warm_up_model(base_url: &str, model: &str) -> Result<()> {
+    reqwest::Client::new()
+        .post(format!("{base_url}/chat/completions"))
+        .timeout(Duration::from_secs(120))
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "." }],
+            "max_tokens": 1
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
 pub async fn probe_openai_models(base_url: &str) -> Result<Vec<String>> {
     probe_openai_models_with_auth(base_url, None).await
 }
@@ -1251,7 +1319,7 @@ pub fn check_runner_starts(bin: &Path) -> Result<()> {
         .arg("--version")
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("Keel's engine could not be started ({})", bin.display()))?;
+        .with_context(|| format!("Velox's engine could not be started ({})", bin.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -1264,7 +1332,7 @@ pub fn check_runner_starts(bin: &Path) -> Result<()> {
         bail!("{hint}");
     }
     bail!(
-        "Keel's engine could not start on this computer: {}",
+        "Velox's engine could not start on this computer: {}",
         text.trim()
     );
 }
@@ -1306,10 +1374,10 @@ pub fn missing_library_hint(output: &str, os_release: &str) -> Option<String> {
     };
     Some(match command {
         Some(cmd) => format!(
-            "Keel's engine needs a system library this computer doesn't have yet ({library}). Open a terminal, run: {cmd} — then press Try again."
+            "Velox's engine needs a system library this computer doesn't have yet ({library}). Open a terminal, run: {cmd} — then press Try again."
         ),
         None => format!(
-            "Keel's engine needs a system library this computer doesn't have yet ({library}). Install it with your system's package manager, then press Try again."
+            "Velox's engine needs a system library this computer doesn't have yet ({library}). Install it with your system's package manager, then press Try again."
         ),
     })
 }

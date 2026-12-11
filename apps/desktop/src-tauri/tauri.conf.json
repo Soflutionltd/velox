@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Velox",
-  "version": "0.1.0",
   "identifier": "com.soflution.velox",
   "build": {
     "frontendDist": "../ui"
@@ -38,16 +37,30 @@
       "icons/icon.png"
     ],
     "macOS": {
-      "minimumSystemVersion": "12.0"
+      "minimumSystemVersion": "27.0"
     },
     "linux": {
       "deb": {
         "section": "devel",
-        "depends": ["libssl3 | libssl3t64", "libgomp1"]
+        "depends": [
+          "libssl3 | libssl3t64",
+          "libgomp1"
+        ]
       },
       "rpm": {
-        "depends": ["libssl.so.3()(64bit)", "libgomp.so.1()(64bit)"]
+        "depends": [
+          "libssl.so.3()(64bit)",
+          "libgomp.so.1()(64bit)"
+        ]
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/Soflutionltd/velox/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFNkM2NENFQjE4NzM5RjcKUldUM09ZZXh6bVJzYnBQb3p0dndReWF6RmdTNUVFUlZpRTQ0K2xpWnpZekhsc1dCbmw3K0RpWHAK"
     }
   }
 }

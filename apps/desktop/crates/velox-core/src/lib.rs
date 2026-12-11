@@ -16,10 +16,10 @@ pub mod remote;
 pub mod runtime;
 pub mod sessions;
 pub mod setup;
+pub mod shell_path;
 pub mod sql_sandbox;
 pub mod streaming;
 pub mod tools;
-pub mod updates;
 pub mod web_search;
 pub mod worktrees;
 

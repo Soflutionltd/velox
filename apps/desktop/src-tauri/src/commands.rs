@@ -25,9 +25,9 @@ use velox_core::mcp::{
 use velox_core::models::scan_local_ggufs_in_dir;
 use velox_core::preset::AppPreset;
 use velox_core::projects::{self, Project, ProjectInfo};
-use velox_core::remote::{load_external_api_key, save_external_api_key, validate_external_connect};
+use velox_core::remote::{load_external_api_key, save_external_api_key, validate_external_connect, validate_external_key_transport};
 use velox_core::runtime::{
-    find_llama_server, find_velox_bin, probe_openai_models_with_auth, EngineManager, EngineMode,
+    default_velox_model_dir, find_llama_server, find_velox_bin, has_model_folder, is_loopback_url, warm_up_model, probe_openai_models_with_auth, EngineManager, EngineMode,
     ModelLaunch,
 };
 use velox_core::sessions::{
@@ -38,6 +38,12 @@ use velox_core::sessions::{
 use velox_core::tools::{apply_staged_edit, validate_workspace_root, StagedEditStatus};
 use velox_core::web_search::{web_search_with_config, WebSearchConfig};
 
+/// Tool calls the agent may chain for one request before it has to answer.
+const MAX_AGENT_STEPS: usize = 60;
+/// Conversation kept for a remote model when Settings leave the context on automatic.
+const REMOTE_CONTEXT_SIZE: u32 = 131_072;
+/// The agent instructions and tools alone take several thousand tokens.
+const LLAMA_CONTEXT_SIZE: u32 = 32_768;
 const GATEWAY_SECRET: &str = "http://velox-gateway.local/v1";
 const WEB_SEARCH_SECRET: &str = "http://velox-web-search.local/v1";
 
@@ -53,6 +59,8 @@ pub struct AppState {
     pub early_decisions: Arc<StdMutex<HashMap<String, ApprovalDecision>>>,
     pub busy: Arc<AtomicBool>,
     pub active_abort: Arc<Mutex<Option<AbortHandle>>>,
+    /// Set once the app tried to start the engine by itself, so "Stop" is respected.
+    pub engine_autostarted: AtomicBool,
     pub open_engine_settings: Arc<StdMutex<bool>>,
 }
 
@@ -94,11 +102,11 @@ fn chosen_mode(cfg: &DesktopConfig) -> Option<EngineMode> {
     if cfg.engine_mode != "auto" {
         return EngineMode::parse(&cfg.engine_mode);
     }
-    if load_macos_omlx().is_some() {
-        return Some(EngineMode::Omlx);
-    }
     if find_velox_bin(cfg.velox_bin.as_deref()).is_some() {
         return Some(EngineMode::VeloxNative);
+    }
+    if load_macos_omlx().is_some() {
+        return Some(EngineMode::Omlx);
     }
     if find_llama_server(cfg.llama_server_path.as_deref()).is_some() {
         return Some(EngineMode::LlamaServer);
@@ -286,6 +294,40 @@ async fn ensure_gateway(state: &AppState) {
 
 /// Keeps a model only when the connected server actually lists it.
 /// The inherited Keel default (`bonsai-4b`) is not a model oMLX serves.
+/// The model the person picked for this engine. A model chosen at a remote provider is
+/// remembered apart, so coming back to the local engine finds its own model again.
+fn wanted_model(mode: Option<EngineMode>, cfg: &DesktopConfig, active: Option<&str>) -> String {
+    if mode == Some(EngineMode::LlamaServer) {
+        let file = || {
+            let path = resolve_gguf(Path::new(cfg.llama_model_path.as_deref()?)).ok()?;
+            Some(path.file_stem()?.to_string_lossy().into_owned())
+        };
+        return active.map(str::to_string).or_else(file).unwrap_or_default();
+    }
+    let picked = match mode {
+        Some(EngineMode::External) => cfg.external_model_name.as_deref(),
+        _ => Some(cfg.selected_model_id.as_str()),
+    };
+    picked
+        .filter(|model| !model.is_empty())
+        .or(active)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn pick_model(cfg: &mut DesktopConfig, model: &str) {
+    let Some(model) = nonempty(model) else { return };
+    // Its model is the GGUF file chosen in Settings.
+    if cfg.engine_mode == EngineMode::LlamaServer.as_config() {
+        return;
+    }
+    if cfg.engine_mode == EngineMode::External.as_config() {
+        cfg.external_model_name = Some(model);
+    } else {
+        cfg.selected_model_id = model;
+    }
+}
+
 fn model_on_server(preferred: &str, available: &[String]) -> String {
     if !preferred.is_empty() && available.iter().any(|model| model == preferred) {
         return preferred.to_string();
@@ -336,12 +378,8 @@ async fn engine_view(state: &AppState) -> EngineView {
     } else {
         Vec::new()
     };
-    let preferred = status
-        .active_model_id
-        .clone()
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| cfg.selected_model_id.clone());
-    let model = if models.is_empty() {
+    let preferred = wanted_model(mode, &cfg, status.active_model_id.as_deref());
+    let model = if models.is_empty() || (mode == Some(EngineMode::External) && !preferred.is_empty()) {
         preferred
     } else {
         model_on_server(&preferred, &models)
@@ -495,6 +533,15 @@ async fn snapshot(state: &AppState, workspace: Option<String>) -> Bootstrap {
 
 #[tauri::command]
 pub async fn bootstrap(state: State<'_, AppState>) -> Result<Bootstrap, String> {
+    if !state.engine_autostarted.swap(true, Ordering::SeqCst) {
+        // llama-server reads the whole model when it starts: it waits for the first question.
+        let mode = chosen_mode(&*state.config.lock().await);
+        if mode == Some(EngineMode::VeloxNative) {
+            if let Err(error) = ensure_engine_running(&state).await {
+                eprintln!("The Velox engine did not start: {error}");
+            }
+        }
+    }
     Ok(snapshot(&state, None).await)
 }
 
@@ -679,6 +726,7 @@ pub async fn send_message(
         return Err("Une réponse est déjà en cours.".into());
     }
     let _busy = BusyGuard(state.busy.clone());
+    ensure_engine_running(&state).await?;
     attach_engine(&state).await;
     let mut session = load_session(&state.data_dir, &input.session_id).map_err(e)?;
     if input.prompt.trim().is_empty() {
@@ -715,24 +763,29 @@ pub async fn send_message(
                 .and_then(|url| load_external_api_key(&state.data_dir, url)),
             _ => None,
         };
-        let preferred = status
-            .active_model_id
-            .clone()
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| cfg.selected_model_id.clone());
+        let preferred = wanted_model(engine.mode, &cfg, status.active_model_id.as_deref());
         let listed = probe_openai_models_with_auth(&status.base_url, key.as_deref())
             .await
             .unwrap_or_default();
-        let model = if listed.is_empty() {
+        let model = if listed.is_empty() || (engine.mode == Some(EngineMode::External) && !preferred.is_empty()) {
             preferred
         } else {
             model_on_server(&preferred, &listed)
         };
-        let ctx = status
-            .active_context_size
-            .filter(|c| *c > 0)
-            .or((cfg.context_window > 0).then_some(cfg.context_window))
-            .unwrap_or(8192);
+        // llama-server fixes its context when it starts; the Velox engine does not.
+        let configured = (cfg.context_window > 0).then_some(cfg.context_window);
+        let active = status.active_context_size.filter(|size| *size > 0);
+        let ctx = if engine.mode == Some(EngineMode::VeloxNative) {
+            configured.or(active)
+        } else {
+            active.or(configured)
+        };
+        let ctx = ctx
+            .unwrap_or(if is_loopback_url(&status.base_url) {
+                8192
+            } else {
+                REMOTE_CONTEXT_SIZE
+            });
         (status.base_url.clone(), model, ctx as usize, key, reachable)
     };
     if !reachable || model_name.is_empty() {
@@ -793,7 +846,7 @@ pub async fn send_message(
         history,
         mcp_config: loaded.active,
         mcp_tools: tools,
-        max_steps: 8,
+        max_steps: MAX_AGENT_STEPS,
         api_key,
         web_search_enabled: input.web_search_enabled,
         web_search: web_search_cfg,
@@ -987,20 +1040,19 @@ pub struct EngineForm {
 #[tauri::command]
 pub async fn save_engine(state: State<'_, AppState>, form: EngineForm) -> Result<Bootstrap, String> {
     if !form.external_url.trim().is_empty() {
-        let url = form.external_url.trim().trim_end_matches('/').to_string();
-        if !(url.starts_with("http://") || url.starts_with("https://")) || !url.ends_with("/v1") {
-            return Err("L'URL externe doit commencer par http:// ou https:// et finir par /v1.".into());
-        }
-        validate_external_connect(&url, true).map_err(e)?;
+        let url = provider_address(&form.external_url, &form.external_key)?;
         if form.clear_key {
             save_external_api_key(&state.data_dir, &url, None).map_err(e)?;
         } else if !form.external_key.trim().is_empty() {
             save_external_api_key(&state.data_dir, &url, Some(form.external_key.trim())).map_err(e)?;
         }
     }
+    let mode_changed;
     {
         let mut cfg = state.config.lock().await;
-        cfg.engine_mode = if form.mode == "auto" { "auto".into() } else { form.mode };
+        let previous = chosen_mode(&cfg);
+        cfg.engine_mode = form.mode;
+        mode_changed = chosen_mode(&cfg) != previous;
         cfg.velox_bin = nonempty(&form.velox_bin);
         cfg.velox_model_dir = nonempty(&form.velox_model_dir);
         if form.velox_port > 0 {
@@ -1012,19 +1064,22 @@ pub async fn save_engine(state: State<'_, AppState>, form: EngineForm) -> Result
             cfg.llama_port = form.llama_port;
         }
         cfg.external_base_url = nonempty(&form.external_url).map(|url| url.trim_end_matches('/').to_string());
-        cfg.external_model_name = nonempty(&form.selected_model_id);
         cfg.context_window = form.context_window;
-        if !form.selected_model_id.trim().is_empty() {
-            cfg.selected_model_id = form.selected_model_id.trim().to_string();
+        // The field still names the model of the engine that was active before the change.
+        if !mode_changed {
+            pick_model(&mut cfg, &form.selected_model_id);
         }
         save_config(&state.config_dir, &cfg).map_err(e)?;
     }
     {
         let mut engine = state.engine.lock().await;
-        if !engine.runtime.is_managed() {
+        if mode_changed || !engine.runtime.is_managed() {
             engine.runtime.stop_sync();
         }
         engine.mode = None;
+    }
+    if chosen_mode(&*state.config.lock().await) == Some(EngineMode::VeloxNative) {
+        ensure_engine_running(&state).await?;
     }
     Ok(snapshot(&state, None).await)
 }
@@ -1036,6 +1091,107 @@ fn nonempty(value: &str) -> Option<String> {
 
 #[tauri::command]
 pub async fn start_engine(state: State<'_, AppState>) -> Result<Bootstrap, String> {
+    launch_engine(&state).await?;
+    Ok(snapshot(&state, None).await)
+}
+
+/// Starts the engine this app manages, when it is not running yet. The Velox engine reads its
+/// model at the first question, llama-server as it starts.
+async fn ensure_engine_running(state: &AppState) -> Result<(), String> {
+    let cfg = state.config.lock().await.clone();
+    let ours = matches!(
+        chosen_mode(&cfg),
+        Some(EngineMode::VeloxNative | EngineMode::LlamaServer)
+    );
+    if !ours || state.engine.lock().await.runtime.is_managed() {
+        return Ok(());
+    }
+    launch_engine(state).await
+}
+
+/// Makes the Velox engine read the model from disk while the person is still typing.
+#[tauri::command]
+pub async fn warm_model(state: State<'_, AppState>, model: String) -> Result<(), String> {
+    let cfg = state.config.lock().await.clone();
+    let mode = chosen_mode(&cfg);
+    if mode == Some(EngineMode::LlamaServer) {
+        return ensure_engine_running(&state).await;
+    }
+    if mode != Some(EngineMode::VeloxNative) || model.is_empty() {
+        return Ok(());
+    }
+    ensure_engine_running(&state).await?;
+    let base_url = state.engine.lock().await.runtime.status().base_url;
+    warm_up_model(&base_url, &model).await.map_err(e)
+}
+
+fn provider_address(url: &str, key: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/').to_string();
+    validate_external_connect(&url, true).map_err(e)?;
+    if !key.trim().is_empty() {
+        validate_external_key_transport(&url).map_err(e)?;
+    }
+    Ok(url)
+}
+
+/// Models offered by an online provider, with the key just typed or the one already saved.
+#[tauri::command]
+pub async fn provider_models(
+    state: State<'_, AppState>,
+    url: String,
+    key: String,
+) -> Result<Vec<String>, String> {
+    let url = provider_address(&url, &key)?;
+    let key = nonempty(&key).or_else(|| load_external_api_key(&state.data_dir, &url));
+    let mut models = probe_openai_models_with_auth(&url, key.as_deref())
+        .await
+        .map_err(|error| {
+            let text = error.to_string();
+            if text.contains("401") || text.contains("403") {
+                "Ce service refuse la clé API. Vérifiez-la, puis réessayez.".to_string()
+            } else {
+                format!("Ce service ne répond pas : {text}")
+            }
+        })?;
+    models.sort();
+    Ok(models)
+}
+
+/// Makes an online provider the active engine. The local model leaves memory.
+#[tauri::command]
+pub async fn use_provider(
+    state: State<'_, AppState>,
+    url: String,
+    key: String,
+    model: String,
+) -> Result<Bootstrap, String> {
+    let url = provider_address(&url, &key)?;
+    let model = nonempty(&model).ok_or("Choisis un modèle.")?;
+    if let Some(key) = nonempty(&key) {
+        save_external_api_key(&state.data_dir, &url, Some(&key)).map_err(e)?;
+    }
+    {
+        let mut cfg = state.config.lock().await;
+        cfg.engine_mode = EngineMode::External.as_config().into();
+        cfg.external_base_url = Some(url);
+        cfg.external_model_name = Some(model);
+        save_config(&state.config_dir, &cfg).map_err(e)?;
+    }
+    state.engine.lock().await.runtime.stop_sync();
+    attach_engine(&state).await;
+    Ok(snapshot(&state, None).await)
+}
+
+/// Lets the agent write in the chosen folder without a review, or asks for one again.
+#[tauri::command]
+pub async fn set_direct_edits(state: State<'_, AppState>, enabled: bool) -> Result<bool, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.auto_apply_edits = enabled;
+    save_config(&state.config_dir, &cfg).map_err(e)?;
+    Ok(enabled)
+}
+
+async fn launch_engine(state: &AppState) -> Result<(), String> {
     let cfg = state.config.lock().await.clone();
     let mode = chosen_mode(&cfg).ok_or_else(|| "Choisis un moteur dans Paramètres.".to_string())?;
     {
@@ -1060,13 +1216,11 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Bootstrap, Strin
                     .velox_model_dir
                     .clone()
                     .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        dirs::home_dir()
-                            .unwrap_or_else(|| PathBuf::from("."))
-                            .join(".velox")
-                            .join("models")
-                    });
-                let _ = std::fs::create_dir_all(&dir);
+                    .unwrap_or_else(default_velox_model_dir);
+                // Without any model the engine would download one before it answers.
+                if !has_model_folder(&dir) {
+                    return Err(format!("Aucun modèle dans {}. Choisis un autre dossier de modèles.", dir.display()));
+                }
                 let model = if cfg.selected_model_id.is_empty() {
                     "velox"
                 } else {
@@ -1074,7 +1228,7 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Bootstrap, Strin
                 };
                 engine
                     .runtime
-                    .start_velox(&bin, &dir, cfg.velox_port, model)
+                    .start_velox(&bin, &dir, cfg.velox_port, model, cfg.context_window)
                     .await
                     .map_err(e)?;
             }
@@ -1084,7 +1238,7 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Bootstrap, Strin
                     .clone()
                     .ok_or_else(|| "Indique un fichier ou un dossier GGUF pour llama-server.".to_string())?;
                 let model_file = resolve_gguf(Path::new(&model_path))?;
-                let ctx = if cfg.context_window > 0 { cfg.context_window } else { 8192 };
+                let ctx = if cfg.context_window > 0 { cfg.context_window } else { LLAMA_CONTEXT_SIZE };
                 let id = model_file
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -1115,7 +1269,7 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Bootstrap, Strin
             }
         }
     }
-    Ok(snapshot(&state, None).await)
+    Ok(())
 }
 
 fn resolve_gguf(path: &Path) -> Result<PathBuf, String> {
@@ -1477,9 +1631,7 @@ pub async fn save_general(
         cfg.personal_context = form.memory;
         cfg.run_in_background = form.autostart;
         cfg.context_window = form.context_window;
-        if !form.selected_model_id.trim().is_empty() {
-            cfg.selected_model_id = form.selected_model_id.trim().to_string();
-        }
+        pick_model(&mut cfg, &form.selected_model_id);
         if let Some(default_on) = form.web_search_default {
             cfg.web_search_default = default_on;
         }

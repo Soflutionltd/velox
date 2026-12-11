@@ -382,7 +382,7 @@ where
         let max_tokens = params
             .context_size
             .saturating_sub(est_prompt + tool_schema_tokens)
-            .clamp(512, 4096);
+            .clamp(512, 8192);
 
         let resp = stream_completion(
             client,
@@ -1116,7 +1116,10 @@ where
                 continue;
             };
 
-            if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+            if let Some(r) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|v| v.as_str()) {
                 reasoning_content.push_str(r);
                 emit(AgentEvent::ThinkingDelta {
                     text: r.to_string(),

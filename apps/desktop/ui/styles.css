@@ -1388,3 +1388,82 @@ svg {
   .sheet-nav-title { display: none; }
   .grid-2, .radio-grid { grid-template-columns: 1fr; }
 }
+
+.ask-sheet {
+  display: grid;
+  gap: 16px;
+  width: min(420px, calc(100vw - 48px));
+  padding: 20px;
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: var(--shadow-sheet);
+}
+
+.approval-detail {
+  max-height: 180px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--code-bg);
+  font: 12px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-toast {
+  --progress: 0%;
+  position: fixed;
+  top: 60px;
+  left: 50%;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 48px);
+  padding: 12px 12px 12px 18px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: var(--shadow-sheet);
+  transform: translateX(-50%);
+}
+
+.update-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  margin-right: 12px;
+  font-size: 13px;
+}
+
+.update-text span {
+  color: var(--ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-bar {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--progress);
+  height: 3px;
+  background: var(--ok);
+  transition: width 160ms linear;
+}
+
+.msg-body .code-block {
+  margin: 12px 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.msg-body .code-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}

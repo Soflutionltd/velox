@@ -16,7 +16,7 @@ const MAX_LIST_ENTRIES: usize = 200;
 const AGENT_LIST_ENTRIES: usize = 120;
 const MAX_SEARCH_MATCHES: usize = 50;
 const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
-const SHELL_TIMEOUT_SECS: u64 = 45;
+const SHELL_TIMEOUT_SECS: u64 = 180;
 
 fn is_ignored_dir_name(name: &str) -> bool {
     matches!(

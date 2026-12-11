@@ -46,7 +46,7 @@ export function renderMarkdown(raw = "") {
       flush(); flushQuote(); closeList();
       const code = [];
       while (++i < lines.length && !lines[i].trim().startsWith(fence[1])) code.push(lines[i]);
-      out.push(`<div class="code-block"><div class="code-block-head"><span>${escapeHtml(fence[2] || "Code")}</span><button class="text-action" data-copy-code>Copy code</button></div><pre><code>${escapeHtml(code.join("\n"))}</code></pre></div>`);
+      out.push(`<div class="code-block"><div class="code-bar"><span>${escapeHtml(fence[2] || "Code")}</span><button type="button" class="copy-code" data-copy-code>Copy code</button></div><pre><code>${escapeHtml(code.join("\n"))}</code></pre></div>`);
     } else if (trimmed.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
       flush(); flushQuote(); closeList();
       const headers = cells(line); i += 1;

@@ -4,7 +4,8 @@
 //! outside DesktopConfig (never in config.json) under data_dir/secrets/.
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +19,7 @@ pub fn validate_external_connect(base_url: &str, confirm_remote: bool) -> Result
     }
     if is_default_managed_loopback(trimmed) {
         bail!(
-            "That address is Keel's own built-in AI engine. Pick a downloaded model in Models instead, or connect Ollama (11434), LM Studio (1234), or FastFlowLM (52625)."
+            "That address is Velox's own built-in AI engine. Pick a downloaded model in Models instead, or connect Ollama (11434), LM Studio (1234), or FastFlowLM (52625)."
         );
     }
     let parsed =
@@ -53,10 +54,25 @@ pub fn external_api_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join("secrets").join("external_api_key")
 }
 
-#[derive(Deserialize, Serialize)]
-struct ExternalCredential<'a> {
-    base_url: std::borrow::Cow<'a, str>,
-    key: std::borrow::Cow<'a, str>,
+/// One key per server address. Earlier versions kept a single `{ base_url, key }` record.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedKeys {
+    PerServer { keys: BTreeMap<String, String> },
+    Single { base_url: String, key: String },
+}
+
+fn load_keys(data_dir: &Path) -> Result<BTreeMap<String, String>> {
+    let raw = match std::fs::read_to_string(external_api_key_path(data_dir)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        read => read.context("Could not read the saved API keys")?,
+    };
+    Ok(
+        match serde_json::from_str(&raw).context("The saved API keys are unreadable")? {
+            SavedKeys::PerServer { keys } => keys,
+            SavedKeys::Single { base_url, key } => BTreeMap::from([(base_url, key)]),
+        },
+    )
 }
 
 fn endpoint_identity(base_url: &str) -> &str {
@@ -65,16 +81,27 @@ fn endpoint_identity(base_url: &str) -> &str {
 
 /// Only return a credential associated with this exact server and API path.
 pub fn load_external_api_key(data_dir: &Path, base_url: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(external_api_key_path(data_dir)).ok()?;
-    let credential: ExternalCredential = serde_json::from_str(&raw).ok()?;
-    (credential.base_url == endpoint_identity(base_url)).then(|| credential.key.into_owned())
+    match load_keys(data_dir) {
+        Ok(mut keys) => keys.remove(endpoint_identity(base_url)),
+        Err(error) => {
+            eprintln!("{error:#}");
+            None
+        }
+    }
 }
 
-/// Save the endpoint and key together so concurrent reads cannot mix them.
+/// Saves the key of one server, or forgets it when `key` is empty. The others are kept.
 pub fn save_external_api_key(data_dir: &Path, base_url: &str, key: Option<&str>) -> Result<()> {
-    let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) else {
-        return clear_external_api_key(data_dir);
-    };
+    let mut keys = load_keys(data_dir)?;
+    let server = endpoint_identity(base_url);
+    match key.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(key) => {
+            keys.insert(server.to_string(), key.to_string());
+        }
+        None => {
+            keys.remove(server);
+        }
+    }
     let path = external_api_key_path(data_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("Could not create secrets folder")?;
@@ -84,19 +111,8 @@ pub fn save_external_api_key(data_dir: &Path, base_url: &str, key: Option<&str>)
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    let record = ExternalCredential {
-        base_url: endpoint_identity(base_url).into(),
-        key: key.into(),
-    };
-    let bytes = serde_json::to_vec(&record)?;
+    let bytes = serde_json::to_vec(&serde_json::json!({ "keys": keys }))?;
     write_private_file(&path, &bytes).context("Could not save API key outside config")
-}
-
-pub fn clear_external_api_key(data_dir: &Path) -> Result<()> {
-    match std::fs::remove_file(external_api_key_path(data_dir)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result.context("Could not clear saved API key"),
-    }
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -217,14 +233,36 @@ mod tests {
         assert!(load_external_api_key(&data_dir, "https://models.example.com/other").is_none());
         save_external_api_key(&data_dir, "https://other.example.com/v1", Some("other-key"))
             .unwrap();
-        assert!(load_external_api_key(&data_dir, provider).is_none());
+        assert_eq!(
+            load_external_api_key(&data_dir, provider).as_deref(),
+            Some("sk-secret-should-not-leak"),
+            "saving the key of a server must keep the others"
+        );
         assert_eq!(
             load_external_api_key(&data_dir, "https://other.example.com/v1").as_deref(),
             Some("other-key")
         );
 
-        clear_external_api_key(&data_dir).unwrap();
-        assert!(!external_api_key_path(&data_dir).exists());
+        save_external_api_key(&data_dir, provider, None).unwrap();
+        assert!(load_external_api_key(&data_dir, provider).is_none());
+        assert!(load_external_api_key(&data_dir, "https://other.example.com/v1").is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_single_key_of_an_earlier_version_is_kept() {
+        let root = temp_dir("legacy");
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(
+            external_api_key_path(&root),
+            r#"{"base_url":"https://models.example.com/v1","key":"old-key"}"#,
+        )
+        .unwrap();
+        save_external_api_key(&root, "https://other.example.com/v1", Some("new-key")).unwrap();
+        assert_eq!(
+            load_external_api_key(&root, "https://models.example.com/v1").as_deref(),
+            Some("old-key")
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
