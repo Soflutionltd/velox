@@ -87,6 +87,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         .merge(routes::anthropic_routes())
         .merge(routes::admin_routes())
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(private_network_cors))
         .with_state(state_for_router);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
@@ -205,6 +206,20 @@ async fn serve_uds(
             }
         });
     }
+}
+
+/// Append `Access-Control-Allow-Private-Network: true` so Chrome 2026
+/// Local Network Access (e.g. LightFrame) can reach `velox serve` directly.
+async fn private_network_cors(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("access-control-allow-private-network"),
+        axum::http::HeaderValue::from_static("true"),
+    );
+    resp
 }
 
 fn parse_memory_limit(s: &str) -> u64 {

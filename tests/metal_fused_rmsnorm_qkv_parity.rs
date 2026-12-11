@@ -28,12 +28,7 @@ fn rand_vec(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-fn quantize_mlx_4bit(
-    w: &[f32],
-    n: usize,
-    k: usize,
-    g: usize,
-) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+fn quantize_mlx_4bit(w: &[f32], n: usize, k: usize, g: usize) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
     let kg = k / g;
     let kp = k / 8;
     let mut qw = vec![0u32; n * kp];
@@ -127,10 +122,16 @@ fn run_parity(dtype: DType, n_q: usize, n_k: usize, n_v: usize, k: usize, seed: 
     let cpu_yv = rmsnorm_then_qmm_cpu(&x_f32, &gamma_f32, eps, &qwv, &scv, &biv, n_v, k, g);
 
     let to_dev = |v: Vec<f32>, shape: (usize, usize)| {
-        Tensor::from_vec(v, shape, &dev).unwrap().to_dtype(dtype).unwrap()
+        Tensor::from_vec(v, shape, &dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap()
     };
     let to_dev1 = |v: Vec<f32>, n: usize| {
-        Tensor::from_vec(v, n, &dev).unwrap().to_dtype(dtype).unwrap()
+        Tensor::from_vec(v, n, &dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap()
     };
 
     let x_dev = to_dev(x_f32, (1, k));
@@ -151,9 +152,27 @@ fn run_parity(dtype: DType, n_q: usize, n_k: usize, n_v: usize, k: usize, seed: 
     )
     .unwrap();
 
-    let yq_f32: Vec<f32> = yq.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
-    let yk_f32: Vec<f32> = yk.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
-    let yv_f32: Vec<f32> = yv.to_dtype(DType::F32).unwrap().flatten_all().unwrap().to_vec1().unwrap();
+    let yq_f32: Vec<f32> = yq
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    let yk_f32: Vec<f32> = yk
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    let yv_f32: Vec<f32> = yv
+        .to_dtype(DType::F32)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
 
     assert_close("Q", &yq_f32, &cpu_yq, dtype, n_q, k);
     assert_close("K", &yk_f32, &cpu_yk, dtype, n_k, k);

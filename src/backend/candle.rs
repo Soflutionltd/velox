@@ -12,6 +12,7 @@
 // `mlx-lm` are resolved.
 
 use super::traits::*;
+use crate::paged::mtplx;
 use crate::paged::pages::{PagedKvCache, PagedKvConfig};
 use crate::paged::qwen3::{PagedQwen3, Qwen3Config as PagedQwen3Config};
 use crate::paged::scheduler::{BatchScheduler, SchedulerConfig, SubmitRequest};
@@ -22,7 +23,9 @@ use candle_transformers::generation::{LogitsProcessor, Sampling};
 use candle_transformers::models::gemma3::{Config as Gemma3Config, Model as Gemma3Model};
 use candle_transformers::models::mistral::{Config as MistralConfig, Model as MistralModel};
 use candle_transformers::models::phi3::{Config as Phi3Config, Model as Phi3Model};
-use candle_transformers::models::qwen3::{Config as Qwen3Config, ModelForCausalLM as Qwen3ForCausalLM};
+use candle_transformers::models::qwen3::{
+    Config as Qwen3Config, ModelForCausalLM as Qwen3ForCausalLM,
+};
 use dashmap::DashMap;
 use futures::stream::BoxStream;
 use minijinja::{context, Environment};
@@ -328,6 +331,30 @@ impl InferenceBackend for CandleBackend {
         handle: &ModelHandle,
         request: &GenerateRequest,
     ) -> anyhow::Result<GenerateResult> {
+        if request.generation_mode.is_mtp() {
+            let support = mtplx::inspect_model_dir(&handle.path)?;
+            let support_note = support
+                .as_ref()
+                .map(|support| {
+                    format!(
+                        "detected {} with depth_max={} at {}",
+                        support.runtime.arch_id,
+                        support.runtime.mtp_depth_max,
+                        support.mtp_path.display()
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "no mtplx_runtime.json + mtp.safetensors sidecar detected".to_string()
+                });
+            anyhow::bail!(
+                "generation_mode=mtp is parsed but not yet wired to a native Velox MTP drafter; \
+                 requested speculative_tokens={} top_k={}; {support_note}; \
+                 use generation_mode=ar or run MTPLX externally for current MTP benchmarks",
+                request.speculative_tokens,
+                request.top_k
+            );
+        }
+
         // Paged path (Qwen3): submit to scheduler, accumulate stream.
         if let Some(paged) = self.paged.get(&handle.id).map(|r| r.clone()) {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamChunk>(64);
@@ -347,7 +374,10 @@ impl InferenceBackend for CandleBackend {
             let mut finish_reason = String::from("stop");
             while let Some(chunk) = rx.recv().await {
                 match chunk {
-                    StreamChunk::Token { token_id, text_delta } => {
+                    StreamChunk::Token {
+                        token_id,
+                        text_delta,
+                    } => {
                         tokens.push(token_id);
                         text.push_str(&text_delta);
                     }
@@ -403,7 +433,10 @@ impl InferenceBackend for CandleBackend {
                 &stop_sequences,
                 |chunk| -> bool {
                     match chunk {
-                        StreamChunk::Token { token_id, text_delta } => {
+                        StreamChunk::Token {
+                            token_id,
+                            text_delta,
+                        } => {
                             all_tokens.push(token_id);
                             full_text.push_str(&text_delta);
                             true
@@ -441,6 +474,30 @@ impl InferenceBackend for CandleBackend {
         handle: &ModelHandle,
         request: &GenerateRequest,
     ) -> anyhow::Result<BoxStream<'static, StreamChunk>> {
+        if request.generation_mode.is_mtp() {
+            let support = mtplx::inspect_model_dir(&handle.path)?;
+            let support_note = support
+                .as_ref()
+                .map(|support| {
+                    format!(
+                        "detected {} with depth_max={} at {}",
+                        support.runtime.arch_id,
+                        support.runtime.mtp_depth_max,
+                        support.mtp_path.display()
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "no mtplx_runtime.json + mtp.safetensors sidecar detected".to_string()
+                });
+            anyhow::bail!(
+                "generation_mode=mtp is parsed but not yet wired to a native Velox MTP drafter; \
+                 requested speculative_tokens={} top_k={}; {support_note}; \
+                 use generation_mode=ar or run MTPLX externally for current MTP benchmarks",
+                request.speculative_tokens,
+                request.top_k
+            );
+        }
+
         // Paged path: route directly through scheduler. Streaming is native.
         if let Some(paged) = self.paged.get(&handle.id).map(|r| r.clone()) {
             let (tx, rx) = tokio::sync::mpsc::channel::<StreamChunk>(64);
@@ -539,12 +596,16 @@ fn detect_architecture(model_dir: &Path) -> anyhow::Result<String> {
             return Ok(first.to_lowercase());
         }
     }
-    anyhow::bail!("Could not detect model_type from config.json at {:?}", model_dir)
+    anyhow::bail!(
+        "Could not detect model_type from config.json at {:?}",
+        model_dir
+    )
 }
 
 fn load_tokenizer(model_dir: &Path) -> anyhow::Result<Tokenizer> {
     let path = model_dir.join("tokenizer.json");
-    Tokenizer::from_file(&path).map_err(|e| anyhow::anyhow!("Tokenizer::from_file({:?}) failed: {e}", path))
+    Tokenizer::from_file(&path)
+        .map_err(|e| anyhow::anyhow!("Tokenizer::from_file({:?}) failed: {e}", path))
 }
 
 /// Load the Jinja chat template, preferring the dedicated `chat_template.jinja`
@@ -575,8 +636,12 @@ fn read_eos_tokens(model_dir: &Path, tokenizer: &Tokenizer) -> Vec<u32> {
         "config.json",
     ] {
         let path = model_dir.join(filename);
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
 
         if let Some(v) = json.get("eos_token_id") {
             collect_id_or_array(v, &mut ids);
@@ -749,7 +814,13 @@ fn run_qwen3_inference(
     } else if top_p <= 0.0 || top_p >= 1.0 {
         LogitsProcessor::from_sampling(rand::random(), Sampling::All { temperature })
     } else {
-        LogitsProcessor::from_sampling(rand::random(), Sampling::TopP { p: top_p, temperature })
+        LogitsProcessor::from_sampling(
+            rand::random(),
+            Sampling::TopP {
+                p: top_p,
+                temperature,
+            },
+        )
     };
 
     // Prefill in one shot at offset = 0.
@@ -796,7 +867,9 @@ fn run_qwen3_inference(
                 break;
             }
             if !stop_sequences.is_empty()
-                && stop_sequences.iter().any(|s| !s.is_empty() && tail.contains(s))
+                && stop_sequences
+                    .iter()
+                    .any(|s| !s.is_empty() && tail.contains(s))
             {
                 finish_reason = "stop".into();
                 break;

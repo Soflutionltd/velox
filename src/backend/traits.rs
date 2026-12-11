@@ -27,6 +27,26 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenerationMode {
+    AutoRegressive,
+    Mtp,
+}
+
+impl GenerationMode {
+    pub fn from_api(value: Option<&str>) -> anyhow::Result<Self> {
+        match value.unwrap_or("ar").trim().to_ascii_lowercase().as_str() {
+            "" | "ar" | "auto" | "auto_regressive" | "autoregressive" => Ok(Self::AutoRegressive),
+            "mtp" | "mtplx" => Ok(Self::Mtp),
+            other => anyhow::bail!("unsupported generation_mode '{other}'"),
+        }
+    }
+
+    pub fn is_mtp(self) -> bool {
+        matches!(self, Self::Mtp)
+    }
+}
+
 pub struct GenerateRequest {
     /// Pre-tokenized prompt (used when caller already tokenized)
     pub prompt_tokens: Vec<u32>,
@@ -36,6 +56,9 @@ pub struct GenerateRequest {
     pub max_tokens: u32,
     pub temperature: f32,
     pub top_p: f32,
+    pub top_k: u32,
+    pub generation_mode: GenerationMode,
+    pub speculative_tokens: u32,
     pub stop_sequences: Vec<String>,
 }
 
@@ -79,7 +102,11 @@ pub trait InferenceBackend: Send + Sync {
     async fn unload_model(&self, handle: &ModelHandle) -> anyhow::Result<()>;
 
     /// Generate tokens (non-streaming)
-    async fn generate(&self, handle: &ModelHandle, request: &GenerateRequest) -> anyhow::Result<GenerateResult>;
+    async fn generate(
+        &self,
+        handle: &ModelHandle,
+        request: &GenerateRequest,
+    ) -> anyhow::Result<GenerateResult>;
 
     /// Generate tokens as a stream of chunks. Default implementation runs the
     /// non-streaming generator and emits the whole result as one chunk; backends
@@ -114,5 +141,7 @@ pub trait InferenceBackend: Send + Sync {
     fn backend_name(&self) -> &str;
 
     /// Check if this backend is available on the current system
-    fn available() -> bool where Self: Sized;
+    fn available() -> bool
+    where
+        Self: Sized;
 }

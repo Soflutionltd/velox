@@ -13,7 +13,7 @@
 //! All RPCs delegate to the same `EnginePool` + `InferenceBackend`
 //! that backs the HTTP routes — no duplicate codegen path.
 
-use crate::backend::traits::{ChatMessage, GenerateRequest, StreamChunk};
+use crate::backend::traits::{ChatMessage, GenerateRequest, GenerationMode, StreamChunk};
 use crate::server::AppState;
 use async_stream::try_stream;
 use futures::StreamExt;
@@ -26,7 +26,9 @@ pub mod proto {
 }
 
 use proto::velox_server::{Velox, VeloxServer};
-use proto::{ChatChunk, GenerateRequest as PbGenerateRequest, ListModelsRequest, ListModelsResponse};
+use proto::{
+    ChatChunk, GenerateRequest as PbGenerateRequest, ListModelsRequest, ListModelsResponse,
+};
 
 /// Concrete service impl. Holds the shared application state by Arc
 /// so it can be cloned cheaply for each in-flight RPC.
@@ -54,8 +56,7 @@ impl Velox for VeloxService {
         Ok(Response::new(ListModelsResponse { ids }))
     }
 
-    type GenerateStream =
-        Pin<Box<dyn Stream<Item = Result<ChatChunk, Status>> + Send + 'static>>;
+    type GenerateStream = Pin<Box<dyn Stream<Item = Result<ChatChunk, Status>> + Send + 'static>>;
 
     async fn generate(
         &self,
@@ -73,7 +74,10 @@ impl Velox for VeloxService {
         let messages: Vec<ChatMessage> = req
             .messages
             .into_iter()
-            .map(|m| ChatMessage { role: m.role, content: m.content })
+            .map(|m| ChatMessage {
+                role: m.role,
+                content: m.content,
+            })
             .collect();
 
         let gen_req = GenerateRequest {
@@ -82,6 +86,9 @@ impl Velox for VeloxService {
             max_tokens: req.max_tokens,
             temperature: req.temperature,
             top_p: req.top_p,
+            top_k: 20,
+            generation_mode: GenerationMode::AutoRegressive,
+            speculative_tokens: 0,
             stop_sequences: req.stop,
         };
 

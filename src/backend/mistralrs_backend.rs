@@ -25,9 +25,7 @@ use dashmap::DashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mistralrs::{
-    IsqType, Model, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder,
-};
+use mistralrs::{IsqType, Model, RequestBuilder, TextMessageRole, TextMessages, TextModelBuilder};
 
 /// One backend instance manages a pool of loaded models keyed by
 /// their handle UUID. mistral.rs's `Model` is `Send + Sync` and owns
@@ -39,7 +37,9 @@ pub struct MistralRsBackend {
 
 impl MistralRsBackend {
     pub fn new() -> Self {
-        Self { models: DashMap::new() }
+        Self {
+            models: DashMap::new(),
+        }
     }
 
     /// Always available; mistral.rs falls back to CPU if no GPU is
@@ -91,6 +91,10 @@ impl InferenceBackend for MistralRsBackend {
         handle: &ModelHandle,
         request: &GenerateRequest,
     ) -> anyhow::Result<GenerateResult> {
+        if request.generation_mode.is_mtp() {
+            anyhow::bail!("generation_mode=mtp is only planned for the native Candle/Metal path");
+        }
+
         let model = self
             .models
             .get(&handle.id)
@@ -124,14 +128,8 @@ impl InferenceBackend for MistralRsBackend {
             .choices
             .first()
             .ok_or_else(|| anyhow::anyhow!("mistralrs: empty choices"))?;
-        let text = choice
-            .message
-            .content
-            .clone()
-            .unwrap_or_default();
-        let finish_reason = choice
-            .finish_reason
-            .clone();
+        let text = choice.message.content.clone().unwrap_or_default();
+        let finish_reason = choice.finish_reason.clone();
 
         Ok(GenerateResult {
             tokens: vec![], // mistral.rs doesn't surface raw token ids in its
@@ -159,7 +157,9 @@ impl InferenceBackend for MistralRsBackend {
     }
 
     async fn embed(&self, _handle: &ModelHandle, _text: &str) -> anyhow::Result<Vec<f32>> {
-        anyhow::bail!("mistralrs backend: embed() not yet wired (use TextEmbeddingBuilder upstream)")
+        anyhow::bail!(
+            "mistralrs backend: embed() not yet wired (use TextEmbeddingBuilder upstream)"
+        )
     }
 
     fn backend_name(&self) -> &str {

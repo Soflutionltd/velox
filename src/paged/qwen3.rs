@@ -18,14 +18,16 @@
 use super::pages::PagedKvCache;
 use anyhow::{anyhow, Context, Result};
 use candle_core::{DType, Device, IndexOp, Module, Tensor};
-use candle_nn::{linear_b, linear_no_bias, rms_norm, Activation, Embedding, Linear, RmsNorm, VarBuilder};
+use candle_nn::{
+    linear_b, linear_no_bias, rms_norm, Activation, Embedding, Linear, RmsNorm, VarBuilder,
+};
 use std::sync::Arc;
 
 #[cfg(all(target_os = "macos", feature = "candle-metal"))]
 use super::metal_kernels::{
-    batched_rope_decode, batched_scatter, flash_decode_pick_n_split,
-    paged_decode_attention, paged_decode_attention_flash, paged_decode_attention_scatter,
-    paged_prefill_attention,
+    batched_rope_decode, batched_scatter, flash_decode_pick_n_split, fused_qk_rmsnorm_rope_decode,
+    gather_last_hidden, paged_decode_attention, paged_decode_attention_flash,
+    paged_decode_attention_flash_scatter, paged_decode_attention_scatter, paged_prefill_attention,
     ScatterSlot,
 };
 
@@ -152,8 +154,7 @@ impl MaybeQLinear {
                 && q.out_features % super::metal_kernels::QMV_FAST_MLX_ROWS_PER_TG == 0
             {
                 let original_shape = x.dims().to_vec();
-                let leading: usize =
-                    original_shape[..original_shape.len() - 1].iter().product();
+                let leading: usize = original_shape[..original_shape.len() - 1].iter().product();
                 if leading == 1 {
                     let x2d = x.reshape((1, q.in_features))?.contiguous()?;
                     let y = super::metal_kernels::fused_rmsnorm_qmv_fast_g64(
@@ -245,9 +246,7 @@ fn maybe_qlinear(
         }
         let g = q.group_size;
         if in_features % g != 0 {
-            anyhow::bail!(
-                "QLinear: in_features {in_features} not divisible by group_size {g}"
-            );
+            anyhow::bail!("QLinear: in_features {in_features} not divisible by group_size {g}");
         }
         if in_features % 8 != 0 {
             anyhow::bail!("QLinear: in_features {in_features} not multiple of 8");
@@ -453,9 +452,27 @@ impl Qwen3MLP {
     fn new(cfg: &Qwen3Config, vb: VarBuilder) -> Result<Self> {
         let q = cfg.quantization.as_ref();
         Ok(Self {
-            gate_proj: maybe_qlinear(cfg.hidden_size, cfg.intermediate_size, false, vb.pp("gate_proj"), q)?,
-            up_proj: maybe_qlinear(cfg.hidden_size, cfg.intermediate_size, false, vb.pp("up_proj"), q)?,
-            down_proj: maybe_qlinear(cfg.intermediate_size, cfg.hidden_size, false, vb.pp("down_proj"), q)?,
+            gate_proj: maybe_qlinear(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                false,
+                vb.pp("gate_proj"),
+                q,
+            )?,
+            up_proj: maybe_qlinear(
+                cfg.hidden_size,
+                cfg.intermediate_size,
+                false,
+                vb.pp("up_proj"),
+                q,
+            )?,
+            down_proj: maybe_qlinear(
+                cfg.intermediate_size,
+                cfg.hidden_size,
+                false,
+                vb.pp("down_proj"),
+                q,
+            )?,
             act_fn: cfg.hidden_act,
         })
     }
@@ -463,7 +480,10 @@ impl Qwen3MLP {
 
 impl Module for Qwen3MLP {
     fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let lhs = self.gate_proj.forward(x).map_err(candle_core::Error::wrap)?
+        let lhs = self
+            .gate_proj
+            .forward(x)
+            .map_err(candle_core::Error::wrap)?
             .apply(&self.act_fn)?;
         let rhs = self.up_proj.forward(x).map_err(candle_core::Error::wrap)?;
         let h = (lhs * rhs)?;
@@ -478,12 +498,33 @@ impl Qwen3MLP {
     /// SwiGLU kernel (`silu(gate) * up` in one dispatch) when activation
     /// is `Silu`.
     fn forward_pre_norm(&self, x: &Tensor, ln: &RmsNorm) -> Result<Tensor> {
-        // Default decode path: single-dispatch 2-way fused RMSNorm + gate/up
-        // kernel (`fused_rmsnorm_gate_up_fast_g64`).  Halves the RMSNorm
-        // reduction cost vs two 1-way `fused_rmsnorm_qmv_fast_g64`.
-        // Set `VELOX_FUSED_GATE_UP=0` to fall back to the 1-way path.
+        // Native decode path: compute RMSNorm once, then run the two MLX qmv
+        // kernels on the materialized normalized hidden state. This trades one
+        // extra materialization for avoiding two RMS reductions and wins
+        // slightly on Qwen3-0.6B, especially under continuous batching.
+        if std::env::var("VELOX_MLP_PRE_RMS").ok().as_deref() != Some("0") {
+            let x_norm = ln.forward(x)?;
+            let gate = self.gate_proj.forward(&x_norm)?;
+            let up = self.up_proj.forward(&x_norm)?;
+            #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+            let h = if matches!(self.act_fn, Activation::Silu)
+                && matches!(x.device(), candle_core::Device::Metal(_))
+            {
+                super::metal_kernels::fused_swiglu(&gate, &up)?
+            } else {
+                (gate.apply(&self.act_fn)? * up)?
+            };
+            #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+            let h = (gate.apply(&self.act_fn)? * up)?;
+            return self.down_proj.forward(&h);
+        }
+
+        // Default decode path: two independent 1-way RMSNorm+qmv kernels.
+        // The 2-way fused gate/up kernel saves one dispatch but currently
+        // loses more in matvec geometry than it saves in launch overhead
+        // on Qwen3-0.6B.  Opt in with `VELOX_FUSED_GATE_UP=1` for ablations.
         #[cfg(all(target_os = "macos", feature = "candle-metal"))]
-        let (gate, up) = if std::env::var("VELOX_FUSED_GATE_UP").ok().as_deref() != Some("0") {
+        let (gate, up) = if std::env::var("VELOX_FUSED_GATE_UP").ok().as_deref() == Some("1") {
             if let Some((g, u)) = self.try_fused_gate_up_pre_norm(x, ln)? {
                 (g, u)
             } else {
@@ -621,10 +662,34 @@ impl PagedQwen3Attention {
         let num_kv_heads = cfg.num_key_value_heads;
         let num_kv_groups = num_heads / num_kv_heads;
         let q_cfg = cfg.quantization.as_ref();
-        let q_proj = maybe_qlinear(cfg.hidden_size, num_heads * head_dim, cfg.attention_bias, vb.pp("q_proj"), q_cfg)?;
-        let k_proj = maybe_qlinear(cfg.hidden_size, num_kv_heads * head_dim, cfg.attention_bias, vb.pp("k_proj"), q_cfg)?;
-        let v_proj = maybe_qlinear(cfg.hidden_size, num_kv_heads * head_dim, cfg.attention_bias, vb.pp("v_proj"), q_cfg)?;
-        let o_proj = maybe_qlinear(num_heads * head_dim, cfg.hidden_size, cfg.attention_bias, vb.pp("o_proj"), q_cfg)?;
+        let q_proj = maybe_qlinear(
+            cfg.hidden_size,
+            num_heads * head_dim,
+            cfg.attention_bias,
+            vb.pp("q_proj"),
+            q_cfg,
+        )?;
+        let k_proj = maybe_qlinear(
+            cfg.hidden_size,
+            num_kv_heads * head_dim,
+            cfg.attention_bias,
+            vb.pp("k_proj"),
+            q_cfg,
+        )?;
+        let v_proj = maybe_qlinear(
+            cfg.hidden_size,
+            num_kv_heads * head_dim,
+            cfg.attention_bias,
+            vb.pp("v_proj"),
+            q_cfg,
+        )?;
+        let o_proj = maybe_qlinear(
+            num_heads * head_dim,
+            cfg.hidden_size,
+            cfg.attention_bias,
+            vb.pp("o_proj"),
+            q_cfg,
+        )?;
         // q_norm/k_norm are optional: present in Qwen3 only. We probe
         // the VarBuilder and default to None on absence.
         let q_norm = rms_norm(head_dim, cfg.rms_norm_eps, vb.pp("q_norm")).ok();
@@ -652,12 +717,7 @@ impl PagedQwen3Attention {
     ///
     /// `x` shape: `[total_tokens, hidden_size]` (already projected from the
     /// embedding stage; we keep things 2-D to make per-seq slicing trivial).
-    fn forward(
-        &self,
-        x: &Tensor,
-        seqs: &[SeqSlice<'_>],
-        pages: &PagedKvCache,
-    ) -> Result<Tensor> {
+    fn forward(&self, x: &Tensor, seqs: &[SeqSlice<'_>], pages: &PagedKvCache) -> Result<Tensor> {
         let q_all = self.q_proj.forward(x)?;
         let k_all = self.k_proj.forward(x)?;
         let v_all = self.v_proj.forward(x)?;
@@ -684,8 +744,7 @@ impl PagedQwen3Attention {
         ln: &RmsNorm,
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
-        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
-        decode_meta: Option<&DecodeMeta>,
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))] decode_meta: Option<&DecodeMeta>,
     ) -> Result<Tensor> {
         // Sprint 1 / Fusion A — mega-decode path:
         //   single-dispatch (RMSNorm + Q/K/V proj + per-head q/k norm + RoPE).
@@ -707,7 +766,13 @@ impl PagedQwen3Attention {
                     let k_3d = k_all.reshape((total, self.num_kv_heads, self.head_dim))?;
                     let v_3d = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
                     return self.forward_decode_fused(
-                        &q_3d, &k_3d, &v_3d, seqs, pages, Some(meta), true,
+                        &q_3d,
+                        &k_3d,
+                        &v_3d,
+                        seqs,
+                        pages,
+                        Some(meta),
+                        true,
                     );
                 }
             }
@@ -721,7 +786,13 @@ impl PagedQwen3Attention {
         if std::env::var("VELOX_FUSED_QKV").ok().as_deref() != Some("0") {
             if let Some((q_all, k_all, v_all)) = self.try_fused_qkv_pre_norm(x_pre_norm, ln)? {
                 return self.forward_with_qkv(
-                    x_pre_norm, q_all, k_all, v_all, seqs, pages, decode_meta,
+                    x_pre_norm,
+                    q_all,
+                    k_all,
+                    v_all,
+                    seqs,
+                    pages,
+                    decode_meta,
                 );
             }
         }
@@ -909,8 +980,7 @@ impl PagedQwen3Attention {
         v_all: Tensor,
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
-        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
-        decode_meta: Option<&DecodeMeta>,
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))] decode_meta: Option<&DecodeMeta>,
     ) -> Result<Tensor> {
         let total = x.dim(0)?;
         debug_assert_eq!(total, seqs.iter().map(|s| s.new_tokens).sum::<usize>());
@@ -940,7 +1010,13 @@ impl PagedQwen3Attention {
                     let k_3d = k_all.reshape((total, self.num_kv_heads, self.head_dim))?;
                     let v_3d = v_all.reshape((total, self.num_kv_heads, self.head_dim))?;
                     return self.forward_decode_fused(
-                        &q_3d, &k_3d, &v_3d, seqs, pages, decode_meta, false,
+                        &q_3d,
+                        &k_3d,
+                        &v_3d,
+                        seqs,
+                        pages,
+                        decode_meta,
+                        false,
                     );
                 }
                 // Prefill path still applies q_norm/k_norm via the standard
@@ -1021,9 +1097,9 @@ impl PagedQwen3Attention {
             //     Need [H, L, D] order for rope helper.
             let q_for_rope = q.transpose(0, 1)?.contiguous()?; // [H, n_new, D]
             let k_for_rope = k_new.transpose(0, 1)?.contiguous()?; // [H_kv, n_new, D]
-            let (q_rot, k_rot) = self
-                .rotary
-                .apply_at_offset(&q_for_rope, &k_for_rope, kv_offset)?;
+            let (q_rot, k_rot) =
+                self.rotary
+                    .apply_at_offset(&q_for_rope, &k_for_rope, kv_offset)?;
 
             // 3c. Write the new K/V into the page pool.
             //     We need to scatter them into pages [block_table[kv_offset/page_size] ..]
@@ -1062,7 +1138,9 @@ impl PagedQwen3Attention {
         }
 
         // 4. Concat per-request outputs back into the packed batch.
-        Tensor::cat(&outputs, 0).context("concat attention outputs").map_err(Into::into)
+        Tensor::cat(&outputs, 0)
+            .context("concat attention outputs")
+            .map_err(Into::into)
     }
 
     /// Fused-decode fast path (pure decode: every seq has n_new=1).
@@ -1119,22 +1197,36 @@ impl PagedQwen3Attention {
             // (Llama / Mistral / Gemma) we keep the plain RoPE-only kernel.
             match (&self.q_norm, &self.k_norm) {
                 (Some(qn), Some(kn)) => {
-                    super::metal_kernels::fused_rmsnorm_rope_decode(
-                        &q_packed,
-                        qn.weight(),
-                        &self.rotary.cos,
-                        &self.rotary.sin,
-                        &meta.offsets_t,
-                        qn.eps() as f32,
-                    )?;
-                    super::metal_kernels::fused_rmsnorm_rope_decode(
-                        &k_packed,
-                        kn.weight(),
-                        &self.rotary.cos,
-                        &self.rotary.sin,
-                        &meta.offsets_t,
-                        kn.eps() as f32,
-                    )?;
+                    if std::env::var("VELOX_FUSED_QK_ROPE").ok().as_deref() != Some("0") {
+                        fused_qk_rmsnorm_rope_decode(
+                            &q_packed,
+                            &k_packed,
+                            qn.weight(),
+                            kn.weight(),
+                            &self.rotary.cos,
+                            &self.rotary.sin,
+                            &meta.offsets_t,
+                            qn.eps() as f32,
+                            kn.eps() as f32,
+                        )?;
+                    } else {
+                        super::metal_kernels::fused_rmsnorm_rope_decode(
+                            &q_packed,
+                            qn.weight(),
+                            &self.rotary.cos,
+                            &self.rotary.sin,
+                            &meta.offsets_t,
+                            qn.eps() as f32,
+                        )?;
+                        super::metal_kernels::fused_rmsnorm_rope_decode(
+                            &k_packed,
+                            kn.weight(),
+                            &self.rotary.cos,
+                            &self.rotary.sin,
+                            &meta.offsets_t,
+                            kn.eps() as f32,
+                        )?;
+                    }
                 }
                 _ => {
                     batched_rope_decode(
@@ -1169,10 +1261,7 @@ impl PagedQwen3Attention {
         // fold the two K/V batched_scatter dispatches into the legacy
         // decode_attention kernel (mutually exclusive with flash; flash
         // wins by orders of magnitude so this is kept only for ablations).
-        let use_flash = std::env::var("VELOX_FLASH_DECODE")
-            .ok()
-            .as_deref()
-            != Some("0");
+        let use_flash = std::env::var("VELOX_FLASH_DECODE").ok().as_deref() != Some("0");
         let use_fused_scatter =
             std::env::var("VELOX_FUSED_DECODE_SCATTER").ok().as_deref() == Some("1");
 
@@ -1196,19 +1285,36 @@ impl PagedQwen3Attention {
             // then run the parallel attention. Fusion B + Flash combo is a
             // future optimisation (would need to interleave scatter into
             // part1, non-trivial because of the per-split race window).
-            batched_scatter(k_pool, &k_packed, &meta.page_ids_t, &meta.slots_t)?;
-            batched_scatter(v_pool, &v_packed, &meta.page_ids_t, &meta.slots_t)?;
             let n_split = flash_decode_pick_n_split(meta.max_kv_len);
-            paged_decode_attention_flash(
-                &q_packed,
-                k_pool,
-                v_pool,
-                &meta.block_table_t,
-                &meta.kv_lens_t,
-                scale,
-                self.sliding_window,
-                n_split,
-            )?
+            if std::env::var("VELOX_FLASH_SCATTER").ok().as_deref() != Some("1") {
+                batched_scatter(k_pool, &k_packed, &meta.page_ids_t, &meta.slots_t)?;
+                batched_scatter(v_pool, &v_packed, &meta.page_ids_t, &meta.slots_t)?;
+                paged_decode_attention_flash(
+                    &q_packed,
+                    k_pool,
+                    v_pool,
+                    &meta.block_table_t,
+                    &meta.kv_lens_t,
+                    scale,
+                    self.sliding_window,
+                    n_split,
+                )?
+            } else {
+                paged_decode_attention_flash_scatter(
+                    &q_packed,
+                    k_pool,
+                    v_pool,
+                    &k_packed,
+                    &v_packed,
+                    &meta.page_ids_t,
+                    &meta.slots_t,
+                    &meta.block_table_t,
+                    &meta.kv_lens_t,
+                    scale,
+                    self.sliding_window,
+                    n_split,
+                )?
+            }
         } else {
             batched_scatter(k_pool, &k_packed, &meta.page_ids_t, &meta.slots_t)?;
             batched_scatter(v_pool, &v_packed, &meta.page_ids_t, &meta.slots_t)?;
@@ -1460,9 +1566,7 @@ fn build_causal_mask(
 ) -> Result<Tensor> {
     let minf = f32::NEG_INFINITY;
     let mask: Vec<f32> = (0..new_tokens)
-        .flat_map(|i| {
-            (0..total_kv).map(move |j| if j <= kv_offset + i { 0.0 } else { minf })
-        })
+        .flat_map(|i| (0..total_kv).map(move |j| if j <= kv_offset + i { 0.0 } else { minf }))
         .collect();
     Tensor::from_slice(&mask, (1, new_tokens, total_kv), device)?
         .to_dtype(dtype)
@@ -1502,7 +1606,12 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    fn new(cfg: &Qwen3Config, rotary: Arc<RotaryEmbedding>, layer_idx: usize, vb: VarBuilder) -> Result<Self> {
+    fn new(
+        cfg: &Qwen3Config,
+        rotary: Arc<RotaryEmbedding>,
+        layer_idx: usize,
+        vb: VarBuilder,
+    ) -> Result<Self> {
         Ok(Self {
             self_attn: PagedQwen3Attention::new(cfg, rotary, layer_idx, vb.pp("self_attn"))?,
             mlp: Qwen3MLP::new(cfg, vb.pp("mlp"))?,
@@ -1520,8 +1629,7 @@ impl DecoderLayer {
         x: &Tensor,
         seqs: &[SeqSlice<'_>],
         pages: &PagedKvCache,
-        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
-        decode_meta: Option<&DecodeMeta>,
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))] decode_meta: Option<&DecodeMeta>,
     ) -> Result<Tensor> {
         // Pass `x` (pre-norm) directly into the attention block; it will
         // call the fused `RMSNorm + qmv_fast` kernel for Q/K/V projections
@@ -1565,7 +1673,20 @@ impl PagedQwen3 {
             layers.push(DecoderLayer::new(cfg, rotary.clone(), i, vb_l.pp(i))?);
         }
         let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("model.norm"))?;
-        let lm_head = if cfg.tie_word_embeddings {
+        let lm_head = if cfg.tie_word_embeddings && cfg.quantization.is_some() {
+            // Tied-output checkpoints store `model.embed_tokens` in the same
+            // MLX 4-bit format as other linear weights.  Keep the embedding
+            // table dequantized for token lookup, but run the huge vocab
+            // projection through the quantized qmv/qmm path instead of a
+            // dense BF16 matmul.
+            maybe_qlinear(
+                cfg.hidden_size,
+                cfg.vocab_size,
+                false,
+                vb.pp("model.embed_tokens"),
+                cfg.quantization.as_ref(),
+            )?
+        } else if cfg.tie_word_embeddings {
             MaybeQLinear::Plain(Linear::new(embed_tokens.embeddings().clone(), None))
         } else {
             maybe_qlinear(
@@ -1622,17 +1743,47 @@ impl PagedQwen3 {
             )?;
         }
 
-        let h = self.norm.forward(&h)?;
-
-        // Pick the last new token's hidden state per request, then project.
-        let mut last_hs: Vec<Tensor> = Vec::with_capacity(step.seqs.len());
-        let mut cursor = 0usize;
-        for seq in step.seqs {
-            let last_idx = cursor + seq.new_tokens - 1;
-            last_hs.push(h.i(last_idx)?.unsqueeze(0)?);
-            cursor += seq.new_tokens;
-        }
-        let last = Tensor::cat(&last_hs, 0)?; // [num_reqs, hidden]
+        // Pick the last new token's hidden state per request, then apply the
+        // final RMSNorm + vocab projection. RMSNorm is row-wise, so selecting
+        // before normalizing is equivalent and avoids normalizing prompt
+        // positions whose logits are discarded. Do not use the fused
+        // RMSNorm+qmv kernel for the vocab projection: for a huge tied
+        // lm_head it recomputes the RMSNorm once per 8 output rows.
+        #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+        let last = if step.seqs.len() > 1
+            && std::env::var("VELOX_GATHER_LAST").ok().as_deref() != Some("0")
+            && matches!(h.device(), Device::Metal(_))
+        {
+            let mut indices = Vec::with_capacity(step.seqs.len());
+            let mut cursor = 0usize;
+            for seq in step.seqs {
+                indices.push((cursor + seq.new_tokens - 1) as u32);
+                cursor += seq.new_tokens;
+            }
+            let indices = Tensor::from_vec(indices, step.seqs.len(), &self.device)?;
+            gather_last_hidden(&h.contiguous()?, &indices)?
+        } else {
+            let mut last_hs: Vec<Tensor> = Vec::with_capacity(step.seqs.len());
+            let mut cursor = 0usize;
+            for seq in step.seqs {
+                let last_idx = cursor + seq.new_tokens - 1;
+                last_hs.push(h.i(last_idx)?.unsqueeze(0)?);
+                cursor += seq.new_tokens;
+            }
+            Tensor::cat(&last_hs, 0)?
+        }; // [num_reqs, hidden]
+        #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+        let last = {
+            let mut last_hs: Vec<Tensor> = Vec::with_capacity(step.seqs.len());
+            let mut cursor = 0usize;
+            for seq in step.seqs {
+                let last_idx = cursor + seq.new_tokens - 1;
+                last_hs.push(h.i(last_idx)?.unsqueeze(0)?);
+                cursor += seq.new_tokens;
+            }
+            Tensor::cat(&last_hs, 0)?
+        }; // [num_reqs, hidden]
+        let last = self.norm.forward(&last)?;
         let logits = self.lm_head.forward(&last)?;
 
         // Phase 1: per-token dispatch breakdown + wall-time.
@@ -1722,7 +1873,10 @@ impl PagedQwen3 {
                 t.ok_or_else(|| anyhow!("tap layer {} ({}) was never reached", i, tap_layers[i]))
             })
             .collect::<Result<_>>()?;
-        let fused_h = Tensor::cat(&taps_full.iter().collect::<Vec<_>>(), candle_core::D::Minus1)?;
+        let fused_h = Tensor::cat(
+            &taps_full.iter().collect::<Vec<_>>(),
+            candle_core::D::Minus1,
+        )?;
 
         let h_norm = self.norm.forward(&h)?;
         let mut last_hs: Vec<Tensor> = Vec::with_capacity(step.seqs.len());
@@ -1806,7 +1960,10 @@ impl PagedQwen3 {
                 t.ok_or_else(|| anyhow!("tap layer {} ({}) was never reached", i, tap_layers[i]))
             })
             .collect::<Result<_>>()?;
-        let fused_h = Tensor::cat(&taps_full.iter().collect::<Vec<_>>(), candle_core::D::Minus1)?;
+        let fused_h = Tensor::cat(
+            &taps_full.iter().collect::<Vec<_>>(),
+            candle_core::D::Minus1,
+        )?;
 
         let h_norm = self.norm.forward(&h)?;
         let logits = self.lm_head.forward(&h_norm)?;
@@ -1867,19 +2024,25 @@ fn load_embedding(cfg: &Qwen3Config, vb: VarBuilder) -> Result<Embedding> {
         return Ok(candle_nn::embedding(n, k, vb)?);
     }
 
-    let qweight = vb.get_with_hints_dtype(
-        (n, k / 8),
-        "weight",
-        Default::default(),
-        DType::U32,
-    )?;
+    let qweight = vb.get_with_hints_dtype((n, k / 8), "weight", Default::default(), DType::U32)?;
     let scales = scales_res?;
     let biases = vb.get((n, k / g), "biases")?;
 
     // Dequantize on CPU (this happens once, embed table is small).
-    let qw_cpu: Vec<u32> = qweight.to_device(&Device::Cpu)?.flatten_all()?.to_vec1::<u32>()?;
-    let sc_cpu: Vec<f32> = scales.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-    let bi_cpu: Vec<f32> = biases.to_device(&Device::Cpu)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let qw_cpu: Vec<u32> = qweight
+        .to_device(&Device::Cpu)?
+        .flatten_all()?
+        .to_vec1::<u32>()?;
+    let sc_cpu: Vec<f32> = scales
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let bi_cpu: Vec<f32> = biases
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
     let k_packed = k / 8;
     let k_groups = k / g;
     let mut dq = vec![0f32; n * k];

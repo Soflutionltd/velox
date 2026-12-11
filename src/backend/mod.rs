@@ -6,6 +6,9 @@ pub mod candle;
 #[cfg(feature = "mlx")]
 pub mod mlx;
 
+#[cfg(feature = "mlx")]
+pub mod qwen4_moe;
+
 #[cfg(feature = "llamacpp")]
 pub mod llamacpp;
 
@@ -17,8 +20,8 @@ use std::sync::Arc;
 /// Auto-detect and return the best available backend.
 ///
 /// Selection order (when no explicit override is set):
-///   1. Candle (default — pure Rust, Metal-accelerated on macOS aarch64)
-///   2. MLX    (opt-in via `--features mlx`, currently broken upstream)
+///   1. MLX    (Apple Silicon native, preferred when compiled with `--features mlx`)
+///   2. Candle (pure Rust, Metal-accelerated on macOS aarch64)
 ///   3. mistral.rs (opt-in via `--features mistralrs`, bypasses paged engine)
 ///   4. llama.cpp (opt-in fallback for non-Apple platforms)
 ///
@@ -42,16 +45,16 @@ pub fn detect_backend() -> Arc<dyn traits::InferenceBackend> {
             ),
         }
     }
-    #[cfg(feature = "candle")]
-    {
-        if candle::CandleBackend::available() {
-            return Arc::new(candle::CandleBackend::new());
-        }
-    }
     #[cfg(feature = "mlx")]
     {
         if mlx::MlxBackend::available() {
             return Arc::new(mlx::MlxBackend::new());
+        }
+    }
+    #[cfg(feature = "candle")]
+    {
+        if candle::CandleBackend::available() {
+            return Arc::new(candle::CandleBackend::new());
         }
     }
     #[cfg(feature = "mistralrs")]

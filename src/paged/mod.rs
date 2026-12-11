@@ -21,11 +21,12 @@
 //!   * [`qwen3`] — Qwen3 forked with paged attention
 //!   * [`scheduler`] — batch admission, decode loop, streaming dispatch
 
+pub mod dyn_quant;
 pub mod eagle3;
 pub mod llama;
-pub mod phi3;
-pub mod dyn_quant;
+pub mod mtplx;
 pub mod pages;
+pub mod phi3;
 pub mod prefix_cache;
 pub mod qwen3;
 pub mod request;

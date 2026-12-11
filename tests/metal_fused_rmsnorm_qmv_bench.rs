@@ -68,13 +68,7 @@ fn chained_rmsnorm_qmv(
     qmv_fast_mlx_g64(&h, qweight, scales, biases, g).unwrap()
 }
 
-fn bench_chained(
-    dev: &Device,
-    n: usize,
-    k: usize,
-    g: usize,
-    iters: usize,
-) -> f64 {
+fn bench_chained(dev: &Device, n: usize, k: usize, g: usize, iters: usize) -> f64 {
     let dtype = DType::BF16;
     let x = Tensor::from_vec(rand_vec(k, 1), (1, k), dev)
         .unwrap()
@@ -113,13 +107,7 @@ fn bench_chained(
     start.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64
 }
 
-fn bench_fused(
-    dev: &Device,
-    n: usize,
-    k: usize,
-    g: usize,
-    iters: usize,
-) -> f64 {
+fn bench_fused(dev: &Device, n: usize, k: usize, g: usize, iters: usize) -> f64 {
     let dtype = DType::BF16;
     let x = Tensor::from_vec(rand_vec(k, 1), (1, k), dev)
         .unwrap()
@@ -147,14 +135,12 @@ fn bench_fused(
         .unwrap();
 
     for _ in 0..5 {
-        let y =
-            fused_rmsnorm_qmv_fast_g64(&x, &gamma, eps, &qw_t, &sc_t, &bi_t, g).unwrap();
+        let y = fused_rmsnorm_qmv_fast_g64(&x, &gamma, eps, &qw_t, &sc_t, &bi_t, g).unwrap();
         let _ = y.to_device(&Device::Cpu).unwrap();
     }
     let start = Instant::now();
     for _ in 0..iters {
-        let y =
-            fused_rmsnorm_qmv_fast_g64(&x, &gamma, eps, &qw_t, &sc_t, &bi_t, g).unwrap();
+        let y = fused_rmsnorm_qmv_fast_g64(&x, &gamma, eps, &qw_t, &sc_t, &bi_t, g).unwrap();
         let _ = y.to_device(&Device::Cpu).unwrap();
     }
     start.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64

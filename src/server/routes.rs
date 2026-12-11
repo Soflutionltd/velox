@@ -1,6 +1,8 @@
 use crate::api::tool_calling;
 use crate::backend::traits::*;
-use crate::server::sse::{anthropic_messages_sse, openai_chat_sse};
+use crate::server::sse::{
+    anthropic_messages_sse_with_tools, openai_chat_sse, openai_chat_sse_with_tools,
+};
 use crate::server::AppState;
 use axum::{
     extract::State,
@@ -42,8 +44,14 @@ pub struct ChatCompletionRequest {
     pub temperature: f32,
     #[serde(default = "default_top_p")]
     pub top_p: f32,
+    #[serde(default = "default_top_k")]
+    pub top_k: u32,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    #[serde(default)]
+    pub generation_mode: Option<String>,
+    #[serde(default)]
+    pub speculative_tokens: Option<u32>,
     #[serde(default)]
     pub stop: Option<StopValue>,
     pub tools: Option<Vec<serde_json::Value>>,
@@ -64,14 +72,28 @@ impl StopValue {
     }
 }
 
-fn default_temperature() -> f32 { 0.7 }
-fn default_top_p() -> f32 { 0.95 }
-fn default_max_tokens() -> u32 { 4096 }
+fn default_temperature() -> f32 {
+    0.7
+}
+fn default_top_p() -> f32 {
+    0.95
+}
+fn default_top_k() -> u32 {
+    20
+}
+fn default_max_tokens() -> u32 {
+    4096
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Message {
     pub role: String,
+    #[serde(default)]
     pub content: serde_json::Value,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,19 +135,36 @@ async fn chat_completions(
         Err(e) => return error_json("model_not_found", format!("Model load failed: {e}")),
     };
 
-    let messages: Vec<ChatMessage> = req
+    let mut messages: Vec<ChatMessage> = req
         .messages
         .iter()
-        .map(|m| ChatMessage {
-            role: m.role.clone(),
-            content: extract_text_content(&m.content),
+        .map(|m| {
+            let mut content = extract_text_content(&m.content);
+            if let Some(calls) = &m.tool_calls {
+                for call in calls {
+                    if let Some(func) = call.get("function") {
+                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let args = func.get("arguments").cloned().unwrap_or(serde_json::json!({}));
+                        let block = serde_json::json!({ "name": name, "arguments": args });
+                        if !content.is_empty() {
+                            content.push('\n');
+                        }
+                        content.push_str(&format!("<tool_call>{block}</tool_call>"));
+                    }
+                }
+            }
+            ChatMessage {
+                role: m.role.clone(),
+                content,
+            }
         })
         .collect();
 
-    let stop_sequences = req
-        .stop
-        .map(|s| s.into_vec())
-        .unwrap_or_default();
+    if let Some(tools) = req.tools.as_deref() {
+        inject_tools_into_messages(&mut messages, tools);
+    }
+
+    let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
 
     let gen_req = GenerateRequest {
         prompt_tokens: vec![],
@@ -133,6 +172,12 @@ async fn chat_completions(
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         top_p: req.top_p,
+        top_k: req.top_k,
+        generation_mode: match GenerationMode::from_api(req.generation_mode.as_deref()) {
+            Ok(mode) => mode,
+            Err(e) => return error_json("invalid_request", e.to_string()),
+        },
+        speculative_tokens: req.speculative_tokens.unwrap_or(3),
         stop_sequences,
     };
 
@@ -143,7 +188,8 @@ async fn chat_completions(
             Ok(s) => s,
             Err(e) => return error_json("inference_error", format!("generate_stream: {e}")),
         };
-        return openai_chat_sse(req.model.clone(), stream).into_response();
+        let parse_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        return openai_chat_sse_with_tools(req.model.clone(), stream, parse_tools).into_response();
     }
 
     let result = match backend.generate(&handle, &gen_req).await {
@@ -237,8 +283,14 @@ struct LegacyCompletionRequest {
     temperature: f32,
     #[serde(default = "default_top_p")]
     top_p: f32,
+    #[serde(default = "default_top_k")]
+    top_k: u32,
     #[serde(default = "default_max_tokens")]
     max_tokens: u32,
+    #[serde(default)]
+    generation_mode: Option<String>,
+    #[serde(default)]
+    speculative_tokens: Option<u32>,
     #[serde(default)]
     stop: Option<StopValue>,
 }
@@ -281,6 +333,12 @@ async fn completions(
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         top_p: req.top_p,
+        top_k: req.top_k,
+        generation_mode: match GenerationMode::from_api(req.generation_mode.as_deref()) {
+            Ok(mode) => mode,
+            Err(e) => return error_json("invalid_request", e.to_string()),
+        },
+        speculative_tokens: req.speculative_tokens.unwrap_or(3),
         stop_sequences,
     };
 
@@ -315,7 +373,8 @@ async fn completions(
             "completion_tokens": result.completion_tokens,
             "total_tokens": result.prompt_tokens + result.completion_tokens,
         },
-    })).into_response()
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +398,9 @@ fn extract_text_content(value: &serde_json::Value) -> String {
             .filter_map(|p| {
                 let t = p.get("type")?.as_str()?;
                 if t == "text" {
-                    p.get("text").and_then(|v| v.as_str()).map(|s| s.to_string())
+                    p.get("text")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
                 } else {
                     None
                 }
@@ -379,6 +440,12 @@ struct AnthropicReq {
     temperature: f32,
     #[serde(default = "default_top_p")]
     top_p: f32,
+    #[serde(default = "default_top_k")]
+    top_k: u32,
+    #[serde(default)]
+    generation_mode: Option<String>,
+    #[serde(default)]
+    speculative_tokens: Option<u32>,
     #[serde(default)]
     system: Option<serde_json::Value>,
     #[serde(default)]
@@ -425,12 +492,22 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
         });
     }
 
+    if let Some(tools) = req.tools.as_deref() {
+        inject_tools_into_messages(&mut chat_messages, tools);
+    }
+
     let gen_req = GenerateRequest {
         prompt_tokens: vec![],
         messages: chat_messages,
         max_tokens: req.max_tokens,
         temperature: req.temperature,
         top_p: req.top_p,
+        top_k: req.top_k,
+        generation_mode: match GenerationMode::from_api(req.generation_mode.as_deref()) {
+            Ok(mode) => mode,
+            Err(e) => return error_json("invalid_request", e.to_string()),
+        },
+        speculative_tokens: req.speculative_tokens.unwrap_or(3),
         stop_sequences: req.stop_sequences.unwrap_or_default(),
     };
 
@@ -441,7 +518,9 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
             Ok(s) => s,
             Err(e) => return error_json("inference_error", format!("generate_stream: {e}")),
         };
-        return anthropic_messages_sse(req.model.clone(), stream).into_response();
+        let parse_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
+        return anthropic_messages_sse_with_tools(req.model.clone(), stream, parse_tools)
+            .into_response();
     }
 
     let result = match backend.generate(&handle, &gen_req).await {
@@ -503,10 +582,12 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
             "input_tokens": result.prompt_tokens,
             "output_tokens": result.completion_tokens,
         },
-    })).into_response()
+    }))
+    .into_response()
 }
 
-/// Anthropic content can be a plain string or an array of content blocks.
+/// Anthropic content can be a plain string or an array of content blocks
+/// (`text`, `tool_use`, `tool_result`).
 fn extract_anthropic_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
@@ -514,6 +595,17 @@ fn extract_anthropic_text(value: &serde_json::Value) -> String {
             .iter()
             .filter_map(|p| match p.get("type").and_then(|v| v.as_str()) {
                 Some("text") => p.get("text").and_then(|v| v.as_str()).map(String::from),
+                Some("tool_use") => {
+                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let input = p.get("input").cloned().unwrap_or(serde_json::json!({}));
+                    let block = serde_json::json!({ "name": name, "arguments": input });
+                    Some(format!("<tool_call>{block}</tool_call>"))
+                }
+                Some("tool_result") => {
+                    let content = p.get("content").map(extract_anthropic_text).unwrap_or_default();
+                    let id = p.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                    Some(format!("<tool_response id=\"{id}\">{content}</tool_response>"))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -522,11 +614,85 @@ fn extract_anthropic_text(value: &serde_json::Value) -> String {
     }
 }
 
+/// Inject OpenAI or Anthropic tool definitions into the system message using
+/// Qwen3.5 / Qwen4's native `<tools></tools>` block format so models actually
+/// see available functions and emit `<tool_call>` blocks.
+fn inject_tools_into_messages(messages: &mut Vec<ChatMessage>, tools: &[serde_json::Value]) {
+    if tools.is_empty() {
+        return;
+    }
+    if messages
+        .first()
+        .is_some_and(|m| m.role == "system" && m.content.contains("<tools>"))
+    {
+        return;
+    }
+
+    let mut block = String::from(
+        "# Tools\n\n\
+         You may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n\
+         <tools>\n",
+    );
+    for tool in tools {
+        let normalized = if tool.get("type").and_then(|v| v.as_str()) == Some("function")
+            && tool.get("function").is_some()
+        {
+            tool.clone()
+        } else if let Some(func) = tool.get("function") {
+            serde_json::json!({ "type": "function", "function": func })
+        } else if tool.get("input_schema").is_some() {
+            // Anthropic tool format -> OpenAI function schema.
+            serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": tool.get("name").cloned().unwrap_or(serde_json::json!("")),
+                    "description": tool.get("description").cloned().unwrap_or(serde_json::json!("")),
+                    "parameters": tool.get("input_schema").cloned().unwrap_or(serde_json::json!({"type": "object", "properties": {}})),
+                }
+            })
+        } else {
+            serde_json::json!({ "type": "function", "function": tool })
+        };
+        if let Ok(s) = serde_json::to_string(&normalized) {
+            block.push_str(&s);
+            block.push('\n');
+        }
+    }
+    block.push_str(
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+         <tool_call>\n\
+         <function={function-name}>\n\
+         <parameter={parameter-name}>\n\
+         {parameter-value}\n\
+         </parameter>\n\
+         </function>\n\
+         </tool_call>",
+    );
+
+    if let Some(first) = messages.first_mut().filter(|m| m.role == "system") {
+        if !first.content.is_empty() {
+            first.content.push_str("\n\n");
+        }
+        first.content.push_str(&block);
+    } else {
+        messages.insert(
+            0,
+            ChatMessage {
+                role: "system".into(),
+                content: block,
+            },
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Admin
 // ---------------------------------------------------------------------------
 
-async fn health() -> &'static str { "ok" }
+async fn health() -> &'static str {
+    "ok"
+}
 
 async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({

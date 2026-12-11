@@ -73,6 +73,31 @@ SCATTER_SLOT(scatter_slot_f32,  float)
 SCATTER_SLOT(scatter_slot_f16,  half)
 SCATTER_SLOT(scatter_slot_bf16, bfloat)
 
+// ----- gather_last_hidden ------------------------------------------------
+//
+// Gather selected rows from a contiguous [TOTAL, HIDDEN] hidden-state tensor
+// into [N, HIDDEN]. Used at the end of decode to replace a Candle loop of
+// h.i(last_idx).unsqueeze(0) + Tensor::cat.
+
+#define GATHER_LAST_HIDDEN(NAME, T)                                            \
+kernel void NAME(                                                              \
+    device const T    *hidden      [[buffer(0)]],                              \
+    device const uint *indices     [[buffer(1)]],                              \
+    device       T    *out         [[buffer(2)]],                              \
+    constant uint &hidden_dim      [[buffer(3)]],                              \
+    uint2 tid                     [[thread_position_in_grid]]                  \
+) {                                                                            \
+    uint d = tid.x;                                                            \
+    uint row = tid.y;                                                          \
+    if (d >= hidden_dim) { return; }                                           \
+    uint src_row = indices[row];                                               \
+    out[row * hidden_dim + d] = hidden[src_row * hidden_dim + d];              \
+}
+
+GATHER_LAST_HIDDEN(gather_last_hidden_f32,  float)
+GATHER_LAST_HIDDEN(gather_last_hidden_f16,  half)
+GATHER_LAST_HIDDEN(gather_last_hidden_bf16, bfloat)
+
 // ----- paged_decode_attention -----------------------------------------
 //
 // One fused kernel that does, for a batch of N decoding sequences, the
@@ -481,6 +506,83 @@ kernel void NAME(                                                               
 FUSED_RMSNORM_ROPE_DECODE(fused_rmsnorm_rope_decode_f32,  float)
 FUSED_RMSNORM_ROPE_DECODE(fused_rmsnorm_rope_decode_f16,  half)
 FUSED_RMSNORM_ROPE_DECODE(fused_rmsnorm_rope_decode_bf16, bfloat)
+
+// Same math as two FUSED_RMSNORM_ROPE_DECODE dispatches, but Q and K are
+// processed in one grid: height = Hq + Hkv. This keeps the correct per-head
+// RMSNorm geometry while saving one dispatch per layer.
+#define FUSED_QK_RMSNORM_ROPE_DECODE(NAME, T)                                      \
+kernel void NAME(                                                                  \
+    device       T    *Q            [[buffer(0)]],                                  \
+    device       T    *K            [[buffer(1)]],                                  \
+    device const T    *gamma_q      [[buffer(2)]],                                  \
+    device const T    *gamma_k      [[buffer(3)]],                                  \
+    device const T    *cos_tab      [[buffer(4)]],                                  \
+    device const T    *sin_tab      [[buffer(5)]],                                  \
+    device const uint *offsets      [[buffer(6)]],                                  \
+    constant uint     &num_q_heads  [[buffer(7)]],                                  \
+    constant uint     &num_kv_heads [[buffer(8)]],                                  \
+    constant uint     &half_d       [[buffer(9)]],                                  \
+    constant uint     &cos_stride   [[buffer(10)]],                                 \
+    constant float    &eps_q        [[buffer(11)]],                                 \
+    constant float    &eps_k        [[buffer(12)]],                                 \
+    uint3 tgid                      [[threadgroup_position_in_grid]],               \
+    uint3 tid_in_tg_v               [[thread_position_in_threadgroup]],             \
+    uint3 tg_size_v                 [[threads_per_threadgroup]]                     \
+) {                                                                                \
+    uint h_all = tgid.y;                                                           \
+    uint n = tgid.z;                                                               \
+    uint tid_in_tg = tid_in_tg_v.x;                                                \
+    uint tg_size = tg_size_v.x;                                                    \
+    uint d_full = 2u * half_d;                                                     \
+    bool is_q = h_all < num_q_heads;                                               \
+    uint h = is_q ? h_all : (h_all - num_q_heads);                                 \
+    uint h_dim = is_q ? num_q_heads : num_kv_heads;                                \
+    uint base = (n * h_dim + h) * d_full;                                          \
+                                                                                   \
+    threadgroup float partial[TG_FUSED_RMSNORM_ROPE];                              \
+    float local_sum = 0.f;                                                         \
+    for (uint i = tid_in_tg; i < d_full; i += tg_size) {                           \
+        float v = is_q ? (float)Q[base + i] : (float)K[base + i];                  \
+        local_sum += v * v;                                                        \
+    }                                                                              \
+    partial[tid_in_tg] = local_sum;                                                \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                               \
+    for (uint stride = tg_size >> 1u; stride > 0u; stride >>= 1u) {                \
+        if (tid_in_tg < stride) {                                                  \
+            partial[tid_in_tg] += partial[tid_in_tg + stride];                     \
+        }                                                                          \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+    }                                                                              \
+    float eps = is_q ? eps_q : eps_k;                                              \
+    float inv_rms = rsqrt(partial[0] / (float)d_full + eps);                       \
+    uint off = offsets[n];                                                         \
+    for (uint d_pair = tid_in_tg; d_pair < half_d; d_pair += tg_size) {            \
+        uint i1 = base + d_pair;                                                   \
+        uint i2 = base + d_pair + half_d;                                          \
+        float g1 = is_q ? (float)gamma_q[d_pair] : (float)gamma_k[d_pair];         \
+        float g2 = is_q ? (float)gamma_q[d_pair + half_d]                          \
+                        : (float)gamma_k[d_pair + half_d];                         \
+        float raw1 = is_q ? (float)Q[i1] : (float)K[i1];                           \
+        float raw2 = is_q ? (float)Q[i2] : (float)K[i2];                           \
+        float x1 = raw1 * inv_rms * g1;                                            \
+        float x2 = raw2 * inv_rms * g2;                                            \
+        float c = (float)cos_tab[off * cos_stride + d_pair];                       \
+        float s = (float)sin_tab[off * cos_stride + d_pair];                       \
+        T y1 = (T)(x1 * c - x2 * s);                                               \
+        T y2 = (T)(x1 * s + x2 * c);                                               \
+        if (is_q) {                                                                \
+            Q[i1] = y1;                                                            \
+            Q[i2] = y2;                                                            \
+        } else {                                                                   \
+            K[i1] = y1;                                                            \
+            K[i2] = y2;                                                            \
+        }                                                                          \
+    }                                                                              \
+}
+
+FUSED_QK_RMSNORM_ROPE_DECODE(fused_qk_rmsnorm_rope_decode_f32,  float)
+FUSED_QK_RMSNORM_ROPE_DECODE(fused_qk_rmsnorm_rope_decode_f16,  half)
+FUSED_QK_RMSNORM_ROPE_DECODE(fused_qk_rmsnorm_rope_decode_bf16, bfloat)
 
 // ----- batched_scatter -------------------------------------------------
 //
@@ -2186,6 +2288,162 @@ FLASH_DECODE_PART1(flash_decode_part1_f16,  half)
 FLASH_DECODE_PART1(flash_decode_part1_bf16, bfloat)
 
 // ---------------------------------------------------------------------
+// flash_decode_part1_scatter — split-KV part1 with fused K/V scatter.
+//
+// Same outputs as:
+//   batched_scatter(K_pool, K_input, page_ids, slots)
+//   batched_scatter(V_pool, V_input, page_ids, slots)
+//   flash_decode_part1(...)
+//
+// The current token's K/V are read directly from K_input/V_input for the
+// last visible KV position, then written into the pool by exactly one
+// threadgroup per (seq, kv_head). This avoids the cross-threadgroup race
+// that would happen if attention read the pool slot before a separate
+// writer TG completed.
+// ---------------------------------------------------------------------
+#define FLASH_DECODE_PART1_SCATTER(NAME, T)                                    \
+kernel void NAME(                                                              \
+    device const T     *Q              [[buffer(0)]],                          \
+    device const T     *K_pool         [[buffer(1)]],                          \
+    device const T     *V_pool         [[buffer(2)]],                          \
+    device const uint  *block_tables   [[buffer(3)]],                          \
+    device const uint  *kv_lens        [[buffer(4)]],                          \
+    device       float *M_partial      [[buffer(5)]],                          \
+    device       float *L_partial      [[buffer(6)]],                          \
+    device       float *OUT_partial    [[buffer(7)]],                          \
+    device const T     *K_input        [[buffer(8)]],                          \
+    device const T     *V_input        [[buffer(9)]],                          \
+    device const uint  *page_ids       [[buffer(10)]],                         \
+    device const uint  *slots          [[buffer(11)]],                         \
+    device       T     *K_pool_w       [[buffer(12)]],                         \
+    device       T     *V_pool_w       [[buffer(13)]],                         \
+    constant float &scale              [[buffer(14)]],                         \
+    constant uint  &num_q_heads        [[buffer(15)]],                         \
+    constant uint  &num_kv_heads       [[buffer(16)]],                         \
+    constant uint  &head_dim           [[buffer(17)]],                         \
+    constant uint  &page_size          [[buffer(18)]],                         \
+    constant uint  &max_blocks         [[buffer(19)]],                         \
+    constant uint  &sliding_window     [[buffer(20)]],                         \
+    constant uint  &n_split            [[buffer(21)]],                         \
+    uint3 tg_id                        [[threadgroup_position_in_grid]],       \
+    uint3 tid_v                        [[thread_position_in_threadgroup]],     \
+    uint  simd_lid                     [[thread_index_in_simdgroup]],          \
+    uint  simd_gid                     [[simdgroup_index_in_threadgroup]]      \
+) {                                                                            \
+    uint seq_id    = tg_id.x;                                                  \
+    uint h_q       = tg_id.y;                                                  \
+    uint split     = tg_id.z;                                                  \
+    uint tid       = tid_v.x;                                                  \
+    uint kv_groups = num_q_heads / num_kv_heads;                               \
+    uint h_kv      = h_q / kv_groups;                                          \
+    uint kv_len    = kv_lens[seq_id];                                          \
+    uint start     = (sliding_window > 0u && kv_len > sliding_window)          \
+                     ? (kv_len - sliding_window)                               \
+                     : 0u;                                                     \
+    uint range     = (kv_len > start) ? (kv_len - start) : 0u;                 \
+    uint chunk     = (range + n_split - 1u) / n_split;                         \
+    uint pos_lo    = start + split * chunk;                                    \
+    uint pos_hi    = min(start + (split + 1u) * chunk, kv_len);                \
+    uint last_pos  = kv_len - 1u;                                              \
+    uint last_split = (range > 0u) ? ((range - 1u) / chunk) : 0u;              \
+                                                                               \
+    uint partial_base = (seq_id * num_q_heads + h_q) * n_split + split;        \
+                                                                               \
+    if (pos_lo >= pos_hi) {                                                    \
+        if (tid == 0) {                                                        \
+            M_partial[partial_base] = -INFINITY;                               \
+            L_partial[partial_base] = 0.0;                                     \
+        }                                                                      \
+        if (tid < head_dim) {                                                  \
+            OUT_partial[partial_base * head_dim + tid] = 0.0;                  \
+        }                                                                      \
+        return;                                                                \
+    }                                                                          \
+                                                                               \
+    threadgroup float q_shared[D_MAX];                                         \
+    threadgroup float simd_scratch[8];                                         \
+                                                                               \
+    if (tid < head_dim) {                                                      \
+        q_shared[tid] = (float)Q[(seq_id * num_q_heads + h_q) * head_dim       \
+                                 + tid];                                       \
+    }                                                                          \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+                                                                               \
+    float out_acc  = 0.0;                                                      \
+    float m_local  = -INFINITY;                                                \
+    float l_local  = 0.0;                                                      \
+    uint  nsimds   = (head_dim + 31u) / 32u;                                   \
+                                                                               \
+    for (uint pos = pos_lo; pos < pos_hi; pos++) {                             \
+        uint page_idx = pos / page_size;                                       \
+        uint slot     = pos - page_idx * page_size;                            \
+        uint page_id  = block_tables[seq_id * max_blocks + page_idx];          \
+        uint pool_base = page_id * (num_kv_heads * page_size * head_dim)       \
+                       + h_kv    * (page_size * head_dim)                      \
+                       + slot    * head_dim;                                   \
+        uint input_base = (seq_id * num_kv_heads + h_kv) * head_dim;           \
+        bool is_last = (pos == last_pos);                                      \
+                                                                               \
+        float k_val = (tid < head_dim)                                         \
+            ? (is_last ? (float)K_input[input_base + tid]                      \
+                       : (float)K_pool[pool_base + tid])                       \
+            : 0.0;                                                             \
+        float v_val = (tid < head_dim)                                         \
+            ? (is_last ? (float)V_input[input_base + tid]                      \
+                       : (float)V_pool[pool_base + tid])                       \
+            : 0.0;                                                             \
+                                                                               \
+        float qk_simd = simd_sum((tid < head_dim) ? q_shared[tid] * k_val      \
+                                                  : 0.0);                      \
+        if (simd_lid == 0) {                                                   \
+            simd_scratch[simd_gid] = qk_simd;                                  \
+        }                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+        if (simd_gid == 0) {                                                   \
+            float v = (simd_lid < nsimds) ? simd_scratch[simd_lid] : 0.0;      \
+            float total = simd_sum(v);                                         \
+            if (simd_lid == 0) {                                               \
+                simd_scratch[0] = total * scale;                               \
+            }                                                                  \
+        }                                                                      \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+        float s = simd_scratch[0];                                             \
+                                                                               \
+        float new_m = max(m_local, s);                                         \
+        float alpha = exp(m_local - new_m);                                    \
+        float beta  = exp(s - new_m);                                          \
+        if (tid < head_dim) {                                                  \
+            out_acc = out_acc * alpha + beta * v_val;                          \
+        }                                                                      \
+        l_local = l_local * alpha + beta;                                      \
+        m_local = new_m;                                                       \
+    }                                                                          \
+                                                                               \
+    if (split == last_split && h_q == h_kv * kv_groups && tid < head_dim) {    \
+        uint page_id = page_ids[seq_id];                                       \
+        uint slot    = slots[seq_id];                                          \
+        uint pool_base = page_id * (num_kv_heads * page_size * head_dim)       \
+                       + h_kv    * (page_size * head_dim)                      \
+                       + slot    * head_dim;                                   \
+        uint input_base = (seq_id * num_kv_heads + h_kv) * head_dim;           \
+        K_pool_w[pool_base + tid] = K_input[input_base + tid];                 \
+        V_pool_w[pool_base + tid] = V_input[input_base + tid];                 \
+    }                                                                          \
+                                                                               \
+    if (tid == 0) {                                                            \
+        M_partial[partial_base] = m_local;                                     \
+        L_partial[partial_base] = l_local;                                     \
+    }                                                                          \
+    if (tid < head_dim) {                                                      \
+        OUT_partial[partial_base * head_dim + tid] = out_acc;                  \
+    }                                                                          \
+}
+
+FLASH_DECODE_PART1_SCATTER(flash_decode_part1_scatter_f32,  float)
+FLASH_DECODE_PART1_SCATTER(flash_decode_part1_scatter_f16,  half)
+FLASH_DECODE_PART1_SCATTER(flash_decode_part1_scatter_bf16, bfloat)
+
+// ---------------------------------------------------------------------
 // flash_decode_part2 — combine N_SPLIT partials into final output.
 //
 // One TG per (seq, h_q). Iterates the N_SPLIT partials of this (seq,
@@ -2292,7 +2550,9 @@ fn ensure_pipeline(
         .metal_device()
         .new_compute_pipeline_state_with_function(&func)
         .map_err(|e| anyhow!("compile pipeline {fn_name}: {e:?}"))?;
-    guard.pipelines.insert((registry, fn_name), pipeline.clone());
+    guard
+        .pipelines
+        .insert((registry, fn_name), pipeline.clone());
     Ok(pipeline)
 }
 
@@ -2305,6 +2565,101 @@ fn dtype_kernel_name(dtype: DType) -> CandleResult<&'static str> {
             "paged scatter_slot: unsupported dtype {other:?}"
         ))),
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+fn gather_last_hidden_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "gather_last_hidden_f32",
+        DType::F16 => "gather_last_hidden_f16",
+        DType::BF16 => "gather_last_hidden_bf16",
+        other => bail!("gather_last_hidden: unsupported dtype {other:?}"),
+    })
+}
+
+/// Gather rows from a contiguous `[total, hidden]` tensor using u32 indices.
+///
+/// Returns `[indices.len(), hidden]`. This is intentionally tiny: it replaces
+/// per-row Candle indexing + `Tensor::cat` at the end of decode batches.
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+pub fn gather_last_hidden(hidden: &Tensor, indices: &Tensor) -> AnyResult<Tensor> {
+    let device = hidden.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("gather_last_hidden requires Metal device"),
+    };
+    let (total, hidden_dim) = hidden.dims2()?;
+    let (n_indices,) = indices.dims1().map(|x| (x,))?;
+    if n_indices == 0 {
+        bail!("gather_last_hidden: indices must be non-empty");
+    }
+    if indices.dtype() != DType::U32 {
+        bail!("gather_last_hidden: indices must be U32");
+    }
+    if !hidden.is_contiguous() || !indices.is_contiguous() {
+        bail!("gather_last_hidden: hidden and indices must be contiguous");
+    }
+
+    let dtype = hidden.dtype();
+    let out = unsafe { Tensor::empty((n_indices, hidden_dim), dtype, &device)? };
+    let fn_name = gather_last_hidden_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let elem_bytes = dtype.size_in_bytes();
+    let hidden_dim_u = hidden_dim as u32;
+    let _ = total;
+
+    {
+        let (h_st, h_l) = hidden.storage_and_layout();
+        let h_st = match &*h_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("hidden not metal"),
+        };
+        let (idx_st, idx_l) = indices.storage_and_layout();
+        let idx_st = match &*idx_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("indices not metal"),
+        };
+        let (out_st, out_l) = out.storage_and_layout();
+        let out_st = match &*out_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("out not metal"),
+        };
+
+        let h_off = h_l.start_offset() * elem_bytes;
+        let idx_off = idx_l.start_offset() * 4;
+        let out_off = out_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("gather_last_hidden encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("gather_last_hidden");
+        encoder.set_label("velox.paged.gather_last_hidden");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(h_st.buffer()), h_off);
+        encoder.set_buffer(1, Some(idx_st.buffer()), idx_off);
+        encoder.set_buffer(2, Some(out_st.buffer()), out_off);
+        encoder.set_bytes(3, &hidden_dim_u);
+
+        let grid = MTLSize {
+            width: hidden_dim,
+            height: n_indices,
+            depth: 1,
+        };
+        let tg = MTLSize {
+            width: std::cmp::min(hidden_dim, 256),
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_threads(grid, tg);
+        drop(encoder);
+    }
+
+    Ok(out)
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+pub fn gather_last_hidden(_hidden: &Tensor, _indices: &Tensor) -> AnyResult<Tensor> {
+    bail!("gather_last_hidden is only available on macOS with the candle-metal feature")
 }
 
 /// In-place scatter of a single `[H, D]` slot into a `[P, H, S, D]` pool
@@ -2463,10 +2818,7 @@ impl InplaceOp2 for ScatterSlot {
     }
 }
 
-fn four_dims(
-    l: &Layout,
-    label: &'static str,
-) -> CandleResult<(usize, usize, usize, usize)> {
+fn four_dims(l: &Layout, label: &'static str) -> CandleResult<(usize, usize, usize, usize)> {
     let dims = l.dims();
     if dims.len() != 4 {
         return Err(candle_core::Error::Msg(format!(
@@ -2573,9 +2925,7 @@ pub fn paged_decode_attention(
         bail!("paged_decode_attention: K/V pool shapes must match Q head_dim");
     }
     if h_q % h_kv != 0 {
-        bail!(
-            "paged_decode_attention: H_q={h_q} must be divisible by H_kv={h_kv}"
-        );
+        bail!("paged_decode_attention: H_q={h_q} must be divisible by H_kv={h_kv}");
     }
     if head_dim > D_MAX {
         bail!("paged_decode_attention: head_dim {head_dim} > D_MAX {D_MAX}");
@@ -2588,15 +2938,11 @@ pub fn paged_decode_attention(
 
     let (n_bt, max_blocks) = block_table.dims2()?;
     if n_bt != n {
-        bail!(
-            "paged_decode_attention: block_table N={n_bt} mismatches Q N={n}"
-        );
+        bail!("paged_decode_attention: block_table N={n_bt} mismatches Q N={n}");
     }
     let (n_kv,) = kv_lens.dims1().map(|x| (x,))?;
     if n_kv != n {
-        bail!(
-            "paged_decode_attention: kv_lens N={n_kv} mismatches Q N={n}"
-        );
+        bail!("paged_decode_attention: kv_lens N={n_kv} mismatches Q N={n}");
     }
 
     let dtype = q.dtype();
@@ -2738,6 +3084,16 @@ fn flash_decode_part1_kernel_name(dtype: DType) -> AnyResult<&'static str> {
 }
 
 #[cfg(all(target_os = "macos", feature = "candle-metal"))]
+fn flash_decode_part1_scatter_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "flash_decode_part1_scatter_f32",
+        DType::F16 => "flash_decode_part1_scatter_f16",
+        DType::BF16 => "flash_decode_part1_scatter_bf16",
+        other => bail!("flash_decode_part1_scatter: unsupported dtype {other:?}"),
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
 fn flash_decode_part2_kernel_name(dtype: DType) -> AnyResult<&'static str> {
     Ok(match dtype {
         DType::F32 => "flash_decode_part2_f32",
@@ -2802,7 +3158,15 @@ pub fn paged_decode_attention_flash(
     n_split: u32,
 ) -> AnyResult<Tensor> {
     if n_split <= 1 {
-        return paged_decode_attention(q, k_pool, v_pool, block_table, kv_lens, scale, sliding_window);
+        return paged_decode_attention(
+            q,
+            k_pool,
+            v_pool,
+            block_table,
+            kv_lens,
+            scale,
+            sliding_window,
+        );
     }
 
     let device = q.device().clone();
@@ -2861,9 +3225,8 @@ pub fn paged_decode_attention_flash(
     let n_split_usize = n_split as usize;
     let m_partial = unsafe { Tensor::empty((n, h_q, n_split_usize), DType::F32, &device)? };
     let l_partial = unsafe { Tensor::empty((n, h_q, n_split_usize), DType::F32, &device)? };
-    let out_partial = unsafe {
-        Tensor::empty((n, h_q, n_split_usize, head_dim), DType::F32, &device)?
-    };
+    let out_partial =
+        unsafe { Tensor::empty((n, h_q, n_split_usize, head_dim), DType::F32, &device)? };
     // SAFETY: every (n, h_q, head_dim) cell written by part2.
     let out = unsafe { Tensor::empty((n, h_q, head_dim), dtype, &device)? };
 
@@ -2962,8 +3325,16 @@ pub fn paged_decode_attention_flash(
             encoder.set_bytes(14, &sliding_window);
             encoder.set_bytes(15, &n_split);
 
-            let groups = MTLSize { width: n, height: h_q, depth: n_split_usize };
-            let tg = MTLSize { width: head_dim, height: 1, depth: 1 };
+            let groups = MTLSize {
+                width: n,
+                height: h_q,
+                depth: n_split_usize,
+            };
+            let tg = MTLSize {
+                width: head_dim,
+                height: 1,
+                depth: 1,
+            };
             encoder.dispatch_thread_groups(groups, tg);
         }
 
@@ -2980,8 +3351,302 @@ pub fn paged_decode_attention_flash(
             encoder.set_bytes(5, &head_dim_u);
             encoder.set_bytes(6, &n_split);
 
-            let groups = MTLSize { width: n, height: h_q, depth: 1 };
-            let tg = MTLSize { width: head_dim, height: 1, depth: 1 };
+            let groups = MTLSize {
+                width: n,
+                height: h_q,
+                depth: 1,
+            };
+            let tg = MTLSize {
+                width: head_dim,
+                height: 1,
+                depth: 1,
+            };
+            encoder.dispatch_thread_groups(groups, tg);
+        }
+
+        drop(encoder);
+    }
+
+    Ok(out)
+}
+
+/// Flash-Decoding split-KV with the K/V scatter fused into part1.
+///
+/// Semantically equivalent to:
+/// ```text
+/// batched_scatter(k_pool, k_input, page_ids, slots)
+/// batched_scatter(v_pool, v_input, page_ids, slots)
+/// paged_decode_attention_flash(q, k_pool, v_pool, block_table, kv_lens, ...)
+/// ```
+/// but avoids the two standalone scatter dispatches per layer.
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attention_flash_scatter(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    k_input: &Tensor,
+    v_input: &Tensor,
+    page_ids: &Tensor,
+    slots: &Tensor,
+    block_table: &Tensor,
+    kv_lens: &Tensor,
+    scale: f32,
+    sliding_window: u32,
+    n_split: u32,
+) -> AnyResult<Tensor> {
+    if n_split <= 1 {
+        return paged_decode_attention_scatter(
+            q,
+            k_pool,
+            v_pool,
+            k_input,
+            v_input,
+            page_ids,
+            slots,
+            block_table,
+            kv_lens,
+            scale,
+            sliding_window,
+        );
+    }
+
+    let device = q.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("paged_decode_attention_flash_scatter requires a Metal device"),
+    };
+
+    let (n, h_q, head_dim) = q.dims3()?;
+    let (_p, h_kv, page_size, kd) = k_pool.dims4()?;
+    let (_pv, h_kv_v, ps_v, kd_v) = v_pool.dims4()?;
+    if h_kv != h_kv_v || page_size != ps_v || head_dim != kd || head_dim != kd_v {
+        bail!("paged_decode_attention_flash_scatter: K/V pool shapes must match Q head_dim");
+    }
+    if h_q % h_kv != 0 {
+        bail!("paged_decode_attention_flash_scatter: H_q={h_q} must be divisible by H_kv={h_kv}");
+    }
+    if head_dim > D_MAX {
+        bail!("paged_decode_attention_flash_scatter: head_dim {head_dim} > D_MAX {D_MAX}");
+    }
+    if head_dim % 32 != 0 {
+        bail!("paged_decode_attention_flash_scatter: head_dim {head_dim} not divisible by 32");
+    }
+
+    let (n_bt, max_blocks) = block_table.dims2()?;
+    if n_bt != n {
+        bail!("paged_decode_attention_flash_scatter: block_table N={n_bt} mismatches Q N={n}");
+    }
+    let (n_kv,) = kv_lens.dims1().map(|x| (x,))?;
+    if n_kv != n {
+        bail!("paged_decode_attention_flash_scatter: kv_lens N={n_kv} mismatches Q N={n}");
+    }
+    if k_input.dims3()? != (n, h_kv, head_dim) || v_input.dims3()? != (n, h_kv, head_dim) {
+        bail!(
+            "paged_decode_attention_flash_scatter: K_input/V_input must be [N={n}, H_kv={h_kv}, D={head_dim}]"
+        );
+    }
+    if page_ids.dims() != [n] || slots.dims() != [n] {
+        bail!("paged_decode_attention_flash_scatter: page_ids/slots must be [N={n}]");
+    }
+
+    let dtype = q.dtype();
+    if k_pool.dtype() != dtype
+        || v_pool.dtype() != dtype
+        || k_input.dtype() != dtype
+        || v_input.dtype() != dtype
+    {
+        bail!("paged_decode_attention_flash_scatter: Q/K/V dtype mismatch");
+    }
+    if block_table.dtype() != DType::U32
+        || kv_lens.dtype() != DType::U32
+        || page_ids.dtype() != DType::U32
+        || slots.dtype() != DType::U32
+    {
+        bail!("paged_decode_attention_flash_scatter: integer metadata tensors must be U32");
+    }
+    for (label, t) in [
+        ("q", q),
+        ("k_pool", k_pool),
+        ("v_pool", v_pool),
+        ("k_input", k_input),
+        ("v_input", v_input),
+        ("page_ids", page_ids),
+        ("slots", slots),
+        ("block_table", block_table),
+        ("kv_lens", kv_lens),
+    ] {
+        if !t.is_contiguous() {
+            bail!("paged_decode_attention_flash_scatter: {label} must be contiguous");
+        }
+    }
+
+    let n_split_usize = n_split as usize;
+    let m_partial = unsafe { Tensor::empty((n, h_q, n_split_usize), DType::F32, &device)? };
+    let l_partial = unsafe { Tensor::empty((n, h_q, n_split_usize), DType::F32, &device)? };
+    let out_partial =
+        unsafe { Tensor::empty((n, h_q, n_split_usize, head_dim), DType::F32, &device)? };
+    let out = unsafe { Tensor::empty((n, h_q, head_dim), dtype, &device)? };
+
+    let part1_name = flash_decode_part1_scatter_kernel_name(dtype)?;
+    let part2_name = flash_decode_part2_kernel_name(dtype)?;
+    let pipeline1 = ensure_pipeline(&metal_dev, part1_name)?;
+    let pipeline2 = ensure_pipeline(&metal_dev, part2_name)?;
+
+    let elem_bytes = dtype.size_in_bytes();
+    let h_q_u = h_q as u32;
+    let h_kv_u = h_kv as u32;
+    let head_dim_u = head_dim as u32;
+    let page_size_u = page_size as u32;
+    let max_blocks_u = max_blocks as u32;
+
+    {
+        let (q_st, q_l) = q.storage_and_layout();
+        let q_st = match &*q_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("Q not on metal"),
+        };
+        let (k_st, k_l) = k_pool.storage_and_layout();
+        let k_st = match &*k_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("K not on metal"),
+        };
+        let (v_st, v_l) = v_pool.storage_and_layout();
+        let v_st = match &*v_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("V not on metal"),
+        };
+        let (kin_st, kin_l) = k_input.storage_and_layout();
+        let kin_st = match &*kin_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("K_input not on metal"),
+        };
+        let (vin_st, vin_l) = v_input.storage_and_layout();
+        let vin_st = match &*vin_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("V_input not on metal"),
+        };
+        let (pid_st, pid_l) = page_ids.storage_and_layout();
+        let pid_st = match &*pid_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("page_ids not on metal"),
+        };
+        let (slot_st, slot_l) = slots.storage_and_layout();
+        let slot_st = match &*slot_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("slots not on metal"),
+        };
+        let (bt_st, bt_l) = block_table.storage_and_layout();
+        let bt_st = match &*bt_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("block_table not on metal"),
+        };
+        let (kvl_st, kvl_l) = kv_lens.storage_and_layout();
+        let kvl_st = match &*kvl_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("kv_lens not on metal"),
+        };
+        let (mp_st, mp_l) = m_partial.storage_and_layout();
+        let mp_st = match &*mp_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("M_partial not on metal"),
+        };
+        let (lp_st, lp_l) = l_partial.storage_and_layout();
+        let lp_st = match &*lp_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("L_partial not on metal"),
+        };
+        let (op_st, op_l) = out_partial.storage_and_layout();
+        let op_st = match &*op_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("OUT_partial not on metal"),
+        };
+        let (out_st, out_l) = out.storage_and_layout();
+        let out_st = match &*out_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("out not on metal"),
+        };
+
+        let q_off = q_l.start_offset() * elem_bytes;
+        let k_off = k_l.start_offset() * elem_bytes;
+        let v_off = v_l.start_offset() * elem_bytes;
+        let kin_off = kin_l.start_offset() * elem_bytes;
+        let vin_off = vin_l.start_offset() * elem_bytes;
+        let pid_off = pid_l.start_offset() * 4;
+        let slot_off = slot_l.start_offset() * 4;
+        let bt_off = bt_l.start_offset() * 4;
+        let kvl_off = kvl_l.start_offset() * 4;
+        let mp_off = mp_l.start_offset() * 4;
+        let lp_off = lp_l.start_offset() * 4;
+        let op_off = op_l.start_offset() * 4;
+        let out_off = out_l.start_offset() * elem_bytes;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("flash_decode_scatter encoder: {e}"))?;
+
+        {
+            let _t = super::profiler::DispatchTimer::new("flash_decode_part1_scatter");
+            encoder.set_label("velox.paged.flash_decode_part1_scatter");
+            encoder.set_compute_pipeline_state(&pipeline1);
+            encoder.set_buffer(0, Some(q_st.buffer()), q_off);
+            encoder.set_buffer(1, Some(k_st.buffer()), k_off);
+            encoder.set_buffer(2, Some(v_st.buffer()), v_off);
+            encoder.set_buffer(3, Some(bt_st.buffer()), bt_off);
+            encoder.set_buffer(4, Some(kvl_st.buffer()), kvl_off);
+            encoder.set_buffer(5, Some(mp_st.buffer()), mp_off);
+            encoder.set_buffer(6, Some(lp_st.buffer()), lp_off);
+            encoder.set_buffer(7, Some(op_st.buffer()), op_off);
+            encoder.set_buffer(8, Some(kin_st.buffer()), kin_off);
+            encoder.set_buffer(9, Some(vin_st.buffer()), vin_off);
+            encoder.set_buffer(10, Some(pid_st.buffer()), pid_off);
+            encoder.set_buffer(11, Some(slot_st.buffer()), slot_off);
+            encoder.set_buffer(12, Some(k_st.buffer()), k_off);
+            encoder.set_buffer(13, Some(v_st.buffer()), v_off);
+            encoder.set_bytes(14, &scale);
+            encoder.set_bytes(15, &h_q_u);
+            encoder.set_bytes(16, &h_kv_u);
+            encoder.set_bytes(17, &head_dim_u);
+            encoder.set_bytes(18, &page_size_u);
+            encoder.set_bytes(19, &max_blocks_u);
+            encoder.set_bytes(20, &sliding_window);
+            encoder.set_bytes(21, &n_split);
+
+            let groups = MTLSize {
+                width: n,
+                height: h_q,
+                depth: n_split_usize,
+            };
+            let tg = MTLSize {
+                width: head_dim,
+                height: 1,
+                depth: 1,
+            };
+            encoder.dispatch_thread_groups(groups, tg);
+        }
+
+        {
+            let _t = super::profiler::DispatchTimer::new("flash_decode_part2_scatter");
+            encoder.set_label("velox.paged.flash_decode_part2_scatter");
+            encoder.set_compute_pipeline_state(&pipeline2);
+            encoder.set_buffer(0, Some(mp_st.buffer()), mp_off);
+            encoder.set_buffer(1, Some(lp_st.buffer()), lp_off);
+            encoder.set_buffer(2, Some(op_st.buffer()), op_off);
+            encoder.set_buffer(3, Some(out_st.buffer()), out_off);
+            encoder.set_bytes(4, &h_q_u);
+            encoder.set_bytes(5, &head_dim_u);
+            encoder.set_bytes(6, &n_split);
+
+            let groups = MTLSize {
+                width: n,
+                height: h_q,
+                depth: 1,
+            };
+            let tg = MTLSize {
+                width: head_dim,
+                height: 1,
+                depth: 1,
+            };
             encoder.dispatch_thread_groups(groups, tg);
         }
 
@@ -3006,7 +3671,28 @@ pub fn paged_decode_attention_flash(
 }
 
 #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
-pub fn flash_decode_pick_n_split(_kv_len: u32) -> u32 { 1 }
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attention_flash_scatter(
+    _q: &Tensor,
+    _k_pool: &Tensor,
+    _v_pool: &Tensor,
+    _k_input: &Tensor,
+    _v_input: &Tensor,
+    _page_ids: &Tensor,
+    _slots: &Tensor,
+    _block_table: &Tensor,
+    _kv_lens: &Tensor,
+    _scale: f32,
+    _sliding_window: u32,
+    _n_split: u32,
+) -> AnyResult<Tensor> {
+    bail!("paged_decode_attention_flash_scatter is only available on macOS with the candle-metal feature")
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+pub fn flash_decode_pick_n_split(_kv_len: u32) -> u32 {
+    1
+}
 
 // =====================================================================
 //   paged_decode_attention_scatter — Sprint 1 / Fusion B
@@ -3068,17 +3754,13 @@ pub fn paged_decode_attention_scatter(
         bail!("paged_decode_attention_scatter: K/V pool shapes must match Q head_dim");
     }
     if h_q % h_kv != 0 {
-        bail!(
-            "paged_decode_attention_scatter: H_q={h_q} must be divisible by H_kv={h_kv}"
-        );
+        bail!("paged_decode_attention_scatter: H_q={h_q} must be divisible by H_kv={h_kv}");
     }
     if head_dim > D_MAX {
         bail!("paged_decode_attention_scatter: head_dim {head_dim} > D_MAX {D_MAX}");
     }
     if head_dim % 32 != 0 {
-        bail!(
-            "paged_decode_attention_scatter: head_dim {head_dim} not divisible by 32"
-        );
+        bail!("paged_decode_attention_scatter: head_dim {head_dim} not divisible by 32");
     }
 
     let (n_bt, max_blocks) = block_table.dims2()?;
@@ -3114,9 +3796,7 @@ pub fn paged_decode_attention_scatter(
         || page_ids.dtype() != DType::U32
         || slots.dtype() != DType::U32
     {
-        bail!(
-            "paged_decode_attention_scatter: block_table/kv_lens/page_ids/slots must be U32"
-        );
+        bail!("paged_decode_attention_scatter: block_table/kv_lens/page_ids/slots must be U32");
     }
     for (label, t) in [
         ("q", q),
@@ -3304,9 +3984,7 @@ pub fn batched_rope_decode(
     let (_lmax, half_d) = cos.dims2()?;
     let (_lmax2, half_d2) = sin.dims2()?;
     if half_d != half_d2 || half_d * 2 != d {
-        bail!(
-            "batched_rope_decode: cos/sin shape [Lmax, {half_d}] mismatches D={d}"
-        );
+        bail!("batched_rope_decode: cos/sin shape [Lmax, {half_d}] mismatches D={d}");
     }
     let (n_off,) = offsets.dims1().map(|x| (x,))?;
     if n_off != n {
@@ -3415,6 +4093,15 @@ fn fused_rmsnorm_rope_decode_kernel_name(dtype: DType) -> AnyResult<&'static str
     })
 }
 
+fn fused_qk_rmsnorm_rope_decode_kernel_name(dtype: DType) -> AnyResult<&'static str> {
+    Ok(match dtype {
+        DType::F32 => "fused_qk_rmsnorm_rope_decode_f32",
+        DType::F16 => "fused_qk_rmsnorm_rope_decode_f16",
+        DType::BF16 => "fused_qk_rmsnorm_rope_decode_bf16",
+        other => bail!("fused_qk_rmsnorm_rope_decode: unsupported dtype {other:?}"),
+    })
+}
+
 /// Threadgroup width for `fused_rmsnorm_rope_decode` (must match the
 /// `TG_FUSED_RMSNORM_ROPE` constant in the MSL source).
 const TG_FUSED_RMSNORM_ROPE: usize = 64;
@@ -3446,16 +4133,12 @@ pub fn fused_rmsnorm_rope_decode(
     let (n, h, d) = x.dims3()?;
     let (gamma_d,) = gamma.dims1().map(|x| (x,))?;
     if gamma_d != d {
-        bail!(
-            "fused_rmsnorm_rope_decode: gamma D={gamma_d} mismatches X D={d}"
-        );
+        bail!("fused_rmsnorm_rope_decode: gamma D={gamma_d} mismatches X D={d}");
     }
     let (_lmax, half_d) = cos.dims2()?;
     let (_lmax2, half_d2) = sin.dims2()?;
     if half_d != half_d2 || half_d * 2 != d {
-        bail!(
-            "fused_rmsnorm_rope_decode: cos/sin shape [Lmax, {half_d}] mismatches D={d}"
-        );
+        bail!("fused_rmsnorm_rope_decode: cos/sin shape [Lmax, {half_d}] mismatches D={d}");
     }
     let (n_off,) = offsets.dims1().map(|x| (x,))?;
     if n_off != n {
@@ -3553,6 +4236,156 @@ pub fn fused_rmsnorm_rope_decode(
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", feature = "candle-metal"))]
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qk_rmsnorm_rope_decode(
+    q: &Tensor,
+    k: &Tensor,
+    gamma_q: &Tensor,
+    gamma_k: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    offsets: &Tensor,
+    eps_q: f32,
+    eps_k: f32,
+) -> AnyResult<()> {
+    let device = q.device().clone();
+    let metal_dev = match &device {
+        Device::Metal(d) => d.clone(),
+        _ => bail!("fused_qk_rmsnorm_rope_decode requires Metal device"),
+    };
+    let (n, hq, d) = q.dims3()?;
+    let (nk, hkv, dk) = k.dims3()?;
+    if nk != n || dk != d {
+        bail!("fused_qk_rmsnorm_rope_decode: Q/K shape mismatch");
+    }
+    if gamma_q.dims() != [d] || gamma_k.dims() != [d] {
+        bail!("fused_qk_rmsnorm_rope_decode: gamma_q/k must be [{d}]");
+    }
+    let (_lmax, half_d) = cos.dims2()?;
+    let (_lmax2, half_d2) = sin.dims2()?;
+    if half_d != half_d2 || half_d * 2 != d {
+        bail!("fused_qk_rmsnorm_rope_decode: cos/sin shape mismatches D={d}");
+    }
+    let (n_off,) = offsets.dims1().map(|x| (x,))?;
+    if n_off != n {
+        bail!("fused_qk_rmsnorm_rope_decode: offsets N={n_off} mismatches Q N={n}");
+    }
+    let dtype = q.dtype();
+    if k.dtype() != dtype
+        || gamma_q.dtype() != dtype
+        || gamma_k.dtype() != dtype
+        || cos.dtype() != dtype
+        || sin.dtype() != dtype
+    {
+        bail!("fused_qk_rmsnorm_rope_decode: dtype mismatch");
+    }
+    if offsets.dtype() != DType::U32 {
+        bail!("fused_qk_rmsnorm_rope_decode: offsets must be U32");
+    }
+    for (label, t) in [
+        ("q", q),
+        ("k", k),
+        ("gamma_q", gamma_q),
+        ("gamma_k", gamma_k),
+        ("cos", cos),
+        ("sin", sin),
+        ("offsets", offsets),
+    ] {
+        if !t.is_contiguous() {
+            bail!("fused_qk_rmsnorm_rope_decode: {label} must be contiguous");
+        }
+    }
+
+    let fn_name = fused_qk_rmsnorm_rope_decode_kernel_name(dtype)?;
+    let pipeline = ensure_pipeline(&metal_dev, fn_name)?;
+    let elem_bytes = dtype.size_in_bytes();
+    let hq_u = hq as u32;
+    let hkv_u = hkv as u32;
+    let half_d_u = half_d as u32;
+    let cos_stride_u = half_d as u32;
+
+    {
+        let (q_st, q_l) = q.storage_and_layout();
+        let q_st = match &*q_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("Q not metal"),
+        };
+        let (k_st, k_l) = k.storage_and_layout();
+        let k_st = match &*k_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("K not metal"),
+        };
+        let (gq_st, gq_l) = gamma_q.storage_and_layout();
+        let gq_st = match &*gq_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("gamma_q not metal"),
+        };
+        let (gk_st, gk_l) = gamma_k.storage_and_layout();
+        let gk_st = match &*gk_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("gamma_k not metal"),
+        };
+        let (c_st, c_l) = cos.storage_and_layout();
+        let c_st = match &*c_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("cos not metal"),
+        };
+        let (s_st, s_l) = sin.storage_and_layout();
+        let s_st = match &*s_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("sin not metal"),
+        };
+        let (o_st, o_l) = offsets.storage_and_layout();
+        let o_st = match &*o_st {
+            Storage::Metal(s) => s.clone(),
+            _ => bail!("offsets not metal"),
+        };
+
+        let q_off = q_l.start_offset() * elem_bytes;
+        let k_off = k_l.start_offset() * elem_bytes;
+        let gq_off = gq_l.start_offset() * elem_bytes;
+        let gk_off = gk_l.start_offset() * elem_bytes;
+        let c_off = c_l.start_offset() * elem_bytes;
+        let s_off = s_l.start_offset() * elem_bytes;
+        let o_off = o_l.start_offset() * 4;
+
+        let encoder = metal_dev
+            .command_encoder()
+            .map_err(|e| anyhow!("fused_qk_rmsnorm_rope_decode encoder: {e}"))?;
+        let _t = super::profiler::DispatchTimer::new("fused_qk_rmsnorm_rope_decode");
+        encoder.set_label("velox.paged.fused_qk_rmsnorm_rope_decode");
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(q_st.buffer()), q_off);
+        encoder.set_buffer(1, Some(k_st.buffer()), k_off);
+        encoder.set_buffer(2, Some(gq_st.buffer()), gq_off);
+        encoder.set_buffer(3, Some(gk_st.buffer()), gk_off);
+        encoder.set_buffer(4, Some(c_st.buffer()), c_off);
+        encoder.set_buffer(5, Some(s_st.buffer()), s_off);
+        encoder.set_buffer(6, Some(o_st.buffer()), o_off);
+        encoder.set_bytes(7, &hq_u);
+        encoder.set_bytes(8, &hkv_u);
+        encoder.set_bytes(9, &half_d_u);
+        encoder.set_bytes(10, &cos_stride_u);
+        encoder.set_bytes(11, &eps_q);
+        encoder.set_bytes(12, &eps_k);
+
+        let groups = MTLSize {
+            width: 1,
+            height: hq + hkv,
+            depth: n,
+        };
+        let tg = MTLSize {
+            width: TG_FUSED_RMSNORM_ROPE,
+            height: 1,
+            depth: 1,
+        };
+        encoder.dispatch_thread_groups(groups, tg);
+        drop(encoder);
+    }
+    Ok(())
+}
+
 #[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
 pub fn fused_rmsnorm_rope_decode(
     _x: &Tensor,
@@ -3563,6 +4396,22 @@ pub fn fused_rmsnorm_rope_decode(
     _eps: f32,
 ) -> AnyResult<()> {
     bail!("fused_rmsnorm_rope_decode is only available on macOS with candle-metal")
+}
+
+#[cfg(not(all(target_os = "macos", feature = "candle-metal")))]
+#[allow(clippy::too_many_arguments)]
+pub fn fused_qk_rmsnorm_rope_decode(
+    _q: &Tensor,
+    _k: &Tensor,
+    _gamma_q: &Tensor,
+    _gamma_k: &Tensor,
+    _cos: &Tensor,
+    _sin: &Tensor,
+    _offsets: &Tensor,
+    _eps_q: f32,
+    _eps_k: f32,
+) -> AnyResult<()> {
+    bail!("fused_qk_rmsnorm_rope_decode is only available on macOS with candle-metal")
 }
 
 // =====================================================================
@@ -3596,9 +4445,7 @@ pub fn batched_scatter(
     let (_p, h, s, d) = pool.dims4()?;
     let (n, vh, vd) = values.dims3()?;
     if vh != h || vd != d {
-        bail!(
-            "batched_scatter: values [{n},{vh},{vd}] mismatches pool [_,{h},_,{d}]"
-        );
+        bail!("batched_scatter: values [{n},{vh},{vd}] mismatches pool [_,{h},_,{d}]");
     }
     let (n_pg,) = page_ids.dims1().map(|x| (x,))?;
     let (n_sl,) = slots.dims1().map(|x| (x,))?;
@@ -3611,7 +4458,12 @@ pub fn batched_scatter(
     if page_ids.dtype() != DType::U32 || slots.dtype() != DType::U32 {
         bail!("batched_scatter: page_ids and slots must be U32");
     }
-    for (l, t) in [("pool", pool), ("values", values), ("page_ids", page_ids), ("slots", slots)] {
+    for (l, t) in [
+        ("pool", pool),
+        ("values", values),
+        ("page_ids", page_ids),
+        ("slots", slots),
+    ] {
         if !t.is_contiguous() {
             bail!("batched_scatter: {l} must be contiguous");
         }
@@ -4190,9 +5042,7 @@ pub fn qmm_n_mlx_g64(
     let (m, k) = x.dims2()?;
     let (n, _k_packed) = qweight.dims2()?;
     if !(2..=QMM_N_MLX_M_MAX).contains(&m) {
-        bail!(
-            "qmm_n_mlx_g64 requires 2 ≤ M ≤ {QMM_N_MLX_M_MAX}, got M={m}"
-        );
+        bail!("qmm_n_mlx_g64 requires 2 ≤ M ≤ {QMM_N_MLX_M_MAX}, got M={m}");
     }
     if group_size != QMV_FAST_MLX_GROUP {
         bail!("qmm_n_mlx_g64 requires group_size={QMV_FAST_MLX_GROUP}, got {group_size}");
@@ -4327,14 +5177,10 @@ pub fn fused_rmsnorm_qmv_fast_g64(
         );
     }
     if k % QMV_FAST_MLX_BLOCK_K != 0 {
-        bail!(
-            "fused_rmsnorm_qmv_fast_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}"
-        );
+        bail!("fused_rmsnorm_qmv_fast_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}");
     }
     if n % QMV_FAST_MLX_ROWS_PER_TG != 0 {
-        bail!(
-            "fused_rmsnorm_qmv_fast_g64 requires N % {QMV_FAST_MLX_ROWS_PER_TG} == 0, got N={n}"
-        );
+        bail!("fused_rmsnorm_qmv_fast_g64 requires N % {QMV_FAST_MLX_ROWS_PER_TG} == 0, got N={n}");
     }
     let gamma_dims = gamma.dims();
     if gamma_dims != [k] {
@@ -5062,9 +5908,7 @@ pub fn fused_rmsnorm_gate_up_fast_g64(
         );
     }
     if k % QMV_FAST_MLX_BLOCK_K != 0 {
-        bail!(
-            "fused_rmsnorm_gate_up_fast_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}"
-        );
+        bail!("fused_rmsnorm_gate_up_fast_g64 requires K % {QMV_FAST_MLX_BLOCK_K} == 0, got K={k}");
     }
     for (label, n) in [("n_gate", n_gate), ("n_up", n_up)] {
         if n % QMV_FAST_MLX_ROWS_PER_TG != 0 {
@@ -5332,15 +6176,10 @@ pub fn qmm_4bit(
         bail!("qmm_4bit: K={k} must be a multiple of 8");
     }
     if k_packed != k / 8 {
-        bail!(
-            "qmm_4bit: qweight dim1 {k_packed} != K/8 {} (K={k})",
-            k / 8
-        );
+        bail!("qmm_4bit: qweight dim1 {k_packed} != K/8 {} (K={k})", k / 8);
     }
     if group_size == 0 || group_size % 8 != 0 || k % group_size != 0 {
-        bail!(
-            "qmm_4bit: group_size={group_size} must be a multiple of 8 and divide K={k}"
-        );
+        bail!("qmm_4bit: group_size={group_size} must be a multiple of 8 and divide K={k}");
     }
     let k_groups = k / group_size;
     let (sn, sg) = scales.dims2()?;
@@ -5427,7 +6266,9 @@ pub fn qmm_4bit(
     // v2 beats naive by 1.3–1.9× when N ≥ 2048 (MLP up/down, MoE gates),
     // ties or slightly loses on narrow N (≤1024 attn projections). We
     // restrict v2 to wide-N matmuls and let naive handle narrow-N.
-    let v2_enabled = std::env::var("VELOX_QMM_V2").map(|v| v != "0").unwrap_or(true);
+    let v2_enabled = std::env::var("VELOX_QMM_V2")
+        .map(|v| v != "0")
+        .unwrap_or(true);
     let v2_eligible = v2_enabled
         && m >= QMM_V2_BM
         && m % QMM_V2_BM == 0
@@ -5442,12 +6283,10 @@ pub fn qmm_4bit(
     // k_packed (= K/8) must be divisible by 32, i.e. K % 256 == 0.
     // Holds for every projection in mainstream LLMs. Override with
     // `VELOX_QMM_SIMDCOOP=0` for ablation.
-    let simdcoop_enabled =
-        std::env::var("VELOX_QMM_SIMDCOOP").map(|v| v != "0").unwrap_or(true);
-    let simdcoop_eligible = simdcoop_enabled
-        && !v2_eligible
-        && k % 256 == 0
-        && (k / 8) % 32 == 0;
+    let simdcoop_enabled = std::env::var("VELOX_QMM_SIMDCOOP")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let simdcoop_eligible = simdcoop_enabled && !v2_eligible && k % 256 == 0 && (k / 8) % 32 == 0;
 
     let fn_name = if v2_eligible {
         qmm_4bit_v2_kernel_name(dtype)?
@@ -5545,8 +6384,16 @@ pub fn qmm_4bit(
             encoder.dispatch_thread_groups(tg_count, threads_per_tg);
         } else if simdcoop_eligible {
             // simdcoop: one TG per (m, n) output cell, 32 threads = 1 SIMD.
-            let tg_count = MTLSize { width: m, height: n, depth: 1 };
-            let threads_per_tg = MTLSize { width: 32, height: 1, depth: 1 };
+            let tg_count = MTLSize {
+                width: m,
+                height: n,
+                depth: 1,
+            };
+            let threads_per_tg = MTLSize {
+                width: 32,
+                height: 1,
+                depth: 1,
+            };
             encoder.dispatch_thread_groups(tg_count, threads_per_tg);
         } else if use_tg {
             // TG-tiled: one threadgroup per (TM × TN) output tile,
@@ -5683,8 +6530,9 @@ pub fn paged_decode_attention_cpu(
             for pos in start..kv_len {
                 let page_id = block_table[seq_id * max_blocks + pos / page_size] as usize;
                 let slot = pos % page_size;
-                let base =
-                    page_id * (h_kv * page_size * head_dim) + h_kv_idx * (page_size * head_dim) + slot * head_dim;
+                let base = page_id * (h_kv * page_size * head_dim)
+                    + h_kv_idx * (page_size * head_dim)
+                    + slot * head_dim;
 
                 let mut s = 0f32;
                 for d in 0..head_dim {

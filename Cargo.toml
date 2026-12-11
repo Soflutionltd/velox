@@ -60,13 +60,14 @@ objc2-metal = { version = "0.3", optional = true }
 minijinja = { version = "2", optional = true, features = ["loader"] }
 minijinja-contrib = { version = "2", optional = true, features = ["pycompat"] }
 
-# MLX inference — disabled by default. mlx-lm 0.0.1 (crates.io) has a critical
-# attention/cache bug that causes garbage output during decode. We pin to the
-# `main` branch where the RoPE-offset fix landed, but other inference bugs
-# remain. Use only when upstream is verified working (Phase 2).
-mlx-rs = { git = "https://github.com/oxideai/mlx-rs", branch = "main", optional = true }
-mlx-lm = { git = "https://github.com/oxideai/mlx-rs", branch = "main", optional = true }
-mlx-lm-utils = { git = "https://github.com/oxideai/mlx-rs", branch = "main", optional = true }
+# MLX inference (Apple Silicon native via oxiglade/mlx-rs main -> Apple MLX 0.32.x).
+# Supports Qwen3, Qwen3.5-MoE (Gated DeltaNet + MoE custom Metal kernels), Llama,
+# Qwen4-MoE (native Rust engine with Hyper-Connections, PLE, Gated DeltaNet, QSA),
+# safetensors + affine quantization + GGUF, KV prefix checkpoint/rewind, and bundled draft/MTP.
+mlx-rs = { git = "https://github.com/oxiglade/mlx-rs", branch = "main", optional = true }
+mlx-lm = { git = "https://github.com/oxiglade/mlx-rs", branch = "main", optional = true }
+base64 = { version = "0.22", optional = true }
+fancy-regex = { version = "0.17", optional = true }
 
 # HuggingFace model download
 hf-hub = { version = "0.4", default-features = false, features = ["tokio", "rustls-tls"] }
@@ -80,7 +81,7 @@ tonic-build = "0.12"
 default = ["candle-metal"]
 candle = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:minijinja", "dep:minijinja-contrib"]
 candle-metal = ["candle", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal", "dep:candle-metal-kernels", "dep:objc2-metal"]
-mlx = ["dep:mlx-rs", "dep:mlx-lm", "dep:mlx-lm-utils", "dep:tokenizers"]
+mlx = ["dep:mlx-rs", "dep:mlx-lm", "dep:base64", "dep:fancy-regex"]
 llamacpp = []
 mistralrs = ["dep:mistralrs"]
 

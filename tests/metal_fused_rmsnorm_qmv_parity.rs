@@ -129,9 +129,10 @@ fn run_parity(dtype: DType, n: usize, k: usize, seed: u64) {
         .to_dtype(dtype)
         .unwrap();
 
-    let y =
-        fused_rmsnorm_qmv_fast_g64(&x_dev, &gamma_dev, eps, &qw_dev, &sc_dev, &bi_dev, group_size)
-            .unwrap();
+    let y = fused_rmsnorm_qmv_fast_g64(
+        &x_dev, &gamma_dev, eps, &qw_dev, &sc_dev, &bi_dev, group_size,
+    )
+    .unwrap();
     let y_f32: Vec<f32> = y
         .to_dtype(DType::F32)
         .unwrap()

@@ -63,8 +63,14 @@ fn make_proj(dev: &Device, n: usize, k: usize, g: usize, dtype: DType, seed: u64
     let (qw, sc, bi) = quantize(&w, n, k, g);
     Proj {
         qw: Tensor::from_vec(qw, (n, k / 8), dev).unwrap(),
-        sc: Tensor::from_vec(sc, (n, k / g), dev).unwrap().to_dtype(dtype).unwrap(),
-        bi: Tensor::from_vec(bi, (n, k / g), dev).unwrap().to_dtype(dtype).unwrap(),
+        sc: Tensor::from_vec(sc, (n, k / g), dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap(),
+        bi: Tensor::from_vec(bi, (n, k / g), dev)
+            .unwrap()
+            .to_dtype(dtype)
+            .unwrap(),
     }
 }
 
