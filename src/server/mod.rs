@@ -69,6 +69,17 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         parse_memory_limit(&config.max_model_memory),
     ));
 
+    if config.idle_unload_minutes > 0 {
+        let pool = pool.clone();
+        let idle = std::time::Duration::from_secs(config.idle_unload_minutes * 60);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                pool.unload_idle(idle).await;
+            }
+        });
+    }
+
     // Create scheduler
     let scheduler = Arc::new(Scheduler::new(config.max_concurrent));
 
@@ -90,7 +101,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(private_network_cors))
         .with_state(state_for_router);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
+    let addr = SocketAddr::from((config.host, config.port));
     tracing::info!("Velox Inference Server listening on http://{addr}");
     tracing::info!("OpenAI API: http://{addr}/v1");
     tracing::info!("Anthropic API: http://{addr}/v1/messages");
@@ -138,7 +149,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // axum on the same port is doable via a tower router, but the
     // ergonomic + perf hit isn't worth it for a side-channel.
     let grpc_handle = if let Some(grpc_port) = config.grpc_port {
-        let grpc_addr: SocketAddr = ([0, 0, 0, 0], grpc_port).into();
+        let grpc_addr: SocketAddr = (config.host, grpc_port).into();
         tracing::info!("Velox gRPC listening on grpc://{grpc_addr}");
         let svc = grpc::VeloxService::new(state.clone()).into_server();
         Some(tokio::spawn(async move {

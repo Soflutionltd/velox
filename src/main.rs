@@ -46,6 +46,16 @@ enum Cli {
         #[arg(long, default_value = "8000")]
         port: u16,
 
+        /// Address to listen on. The server has no password: use 0.0.0.0 only on a
+        /// network you trust
+        #[arg(long, default_value = "127.0.0.1")]
+        host: std::net::IpAddr,
+
+        /// Free the memory of a model after this many minutes without a request.
+        /// 0 keeps it loaded
+        #[arg(long, default_value = "0")]
+        idle_unload_minutes: u64,
+
         /// Max memory for loaded models (e.g., "32GB", "80%")
         #[arg(long, default_value = "auto")]
         max_model_memory: String,
@@ -156,6 +166,8 @@ async fn main() -> anyhow::Result<()> {
         Cli::Serve {
             model_dir,
             port,
+            host,
+            idle_unload_minutes,
             max_model_memory,
             ssd_cache_dir,
             hot_cache_pct,
@@ -176,6 +188,8 @@ async fn main() -> anyhow::Result<()> {
             let config = config::ServerConfig {
                 model_dir,
                 port,
+                host,
+                idle_unload_minutes,
                 max_model_memory,
                 ssd_cache_dir,
                 hot_cache_pct,

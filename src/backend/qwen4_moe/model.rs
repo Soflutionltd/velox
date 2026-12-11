@@ -8,7 +8,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use mlx_rs::{
-    fast, memory, nn,
+    fast, memory,
     ops::{
         self,
         indexing::{IndexOp, TryIndexMutOp},
@@ -26,6 +26,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::backend::traits::{GenerateRequest, StreamChunk};
 
 use super::config::Qwen4Config;
+use super::exact::{self, ExactKernels, QuantRef, MAX_DECODE_ROWS, MAX_ROUTER_ROWS};
 use super::tokenizer::{Qwen4Tokenizer, StreamingByteDecoder};
 
 type CompiledFn = RefCell<Box<dyn FnMut(&[Array]) -> mlx_rs::error::Result<Vec<Array>>>>;
@@ -43,30 +44,22 @@ thread_local! {
     static C_SILU: CompiledFn = make_compiled(|a| {
         Ok(vec![a[0].multiply(ops::sigmoid(&a[0])?)?])
     });
-    /// Fused DeltaNet decay: `exp(neg_exp_a_log * softplus(in_a.f32 + dt_bias_f32))` (30x/token).
-    static C_DECAY: CompiledFn = make_compiled(|a| {
-        Ok(vec![a[0]
-            .multiply(nn::softplus(a[1].as_dtype(Dtype::Float32)?.add(&a[2])?)?)?
-            .exp()?])
-    });
     /// Fused HC down-scale + SiLU: `silu(down * inv_hc)` (81x/token).
     static C_HC_DOWN_SILU: CompiledFn = make_compiled(|a| {
         let s = a[0].multiply(&a[1])?;
         Ok(vec![s.multiply(ops::sigmoid(&s)?)?])
     });
-    /// Fused HC injection weight: `sigmoid(raw * inv_hc) * two` (80x/token).
-    static C_HC_INJ_W: CompiledFn = make_compiled(|a| {
-        Ok(vec![ops::sigmoid(a[0].multiply(&a[1])?)?.multiply(&a[2])?])
-    });
-    /// Fused sigmoid gate multiply: `x * sigmoid(gate)` (80x/token).
-    static C_SIGMOID_MUL: CompiledFn = make_compiled(|a| {
-        Ok(vec![a[0].multiply(ops::sigmoid(&a[1])?)?])
-    });
-    /// Fused HC stream mix: `mean(sigmoid(up).reshape([1,-1,4,2048]) * normed.reshape([1,-1,4,2048]), axis=-2)` (81x/pass).
+    /// Prefill stream mix of the final mixer: the four gated streams summed one at a time,
+    /// rounding to BF16 after every product and partial sum.
     static C_HC_MIX: CompiledFn = make_compiled(|a| {
-        let mix_w = ops::sigmoid(&a[0])?.reshape(&[1, -1, 4, 2048])?;
-        let streams = a[1].reshape(&[1, -1, 4, 2048])?;
-        Ok(vec![mix_w.multiply(streams)?.mean_axis(-2, false)?])
+        let gate = ops::sigmoid(&a[0])?;
+        let streams = gate.split_equal(4, -1)?;
+        let normed = a[1].split_equal(4, -1)?;
+        let mut acc = streams[0].multiply(&normed[0])?;
+        for (g, n) in streams.iter().zip(&normed).skip(1) {
+            acc = acc.add(g.multiply(n)?)?;
+        }
+        Ok(vec![acc.multiply(&a[2])?])
     });
     /// Fused HC residual inject: `hyper_input + (branch[1,-1,1,2048] * inj_w[1,-1,4,1]).reshape([1,-1,8192])` (80x/pass).
     static C_HC_INJECT: CompiledFn = make_compiled(|a| {
@@ -74,16 +67,6 @@ thread_local! {
         let w = a[2].reshape(&[1, -1, 4, 1])?;
         let inj = b.multiply(w)?.reshape(&[1, -1, 8192])?;
         Ok(vec![a[0].add(inj)?])
-    });
-    /// Fused MoE weighted sum across top-8 routed experts (41x/pass when unsorted).
-    static C_MOE_WEIGHTED_SUM: CompiledFn = make_compiled(|a| {
-        let proj = a[0].reshape(&[1, -1, 8, 2048])?;
-        let sc = a[1].reshape(&[1, -1, 8, 1])?;
-        Ok(vec![proj.multiply(sc)?.sum_axis(-2, false)?])
-    });
-    /// Fused `routed + sh_down * sigmoid(sh_gate)` (41x/pass).
-    static C_MOE_ADD_SHARED: CompiledFn = make_compiled(|a| {
-        Ok(vec![a[0].add(a[1].multiply(ops::sigmoid(&a[2])?)?)?])
     });
     /// Register-only 6-bit affine QMV for `lm_head` (`2 <= M <= 4`, `gs == 64`, 2 rows/simdgroup).
     static QMV_6B_M4: fast::MetalKernel = fast::MetalKernel::new(
@@ -116,25 +99,9 @@ fn fused_swiglu_split(gate_up: &Array) -> Result<Array> {
 }
 
 #[inline]
-fn fused_moe_weighted_sum(projected: &Array, scores: &Array) -> Result<Array> {
-    Ok(C_MOE_WEIGHTED_SUM.with_borrow_mut(|f| {
-        Ok::<_, mlx_rs::error::Exception>(f(&[projected.clone(), scores.clone()])?.remove(0))
-    })?)
-}
-
-#[inline]
-fn fused_moe_add_shared(routed: &Array, sh_down: &Array, sh_gate: &Array) -> Result<Array> {
-    Ok(C_MOE_ADD_SHARED.with_borrow_mut(|f| {
-        Ok::<_, mlx_rs::error::Exception>(
-            f(&[routed.clone(), sh_down.clone(), sh_gate.clone()])?.remove(0),
-        )
-    })?)
-}
-
-#[inline]
-fn fused_hc_mix(up: &Array, normed: &Array) -> Result<Array> {
+fn fused_hc_mix(up: &Array, normed: &Array, inv_hc: &Array) -> Result<Array> {
     Ok(C_HC_MIX.with_borrow_mut(|f| {
-        Ok::<_, mlx_rs::error::Exception>(f(&[up.clone(), normed.clone()])?.remove(0))
+        Ok::<_, mlx_rs::error::Exception>(f(&[up.clone(), normed.clone(), inv_hc.clone()])?.remove(0))
     })?)
 }
 
@@ -154,36 +121,13 @@ fn fused_swiglu(gate: &Array, up: &Array) -> Result<Array> {
 
 #[inline]
 fn fused_silu(x: &Array) -> Result<Array> {
-    Ok(C_SILU.with_borrow_mut(|f| Ok::<_, mlx_rs::error::Exception>(f(&[x.clone()])?.remove(0)))?)
-}
-
-#[inline]
-fn fused_decay(neg_exp_a_log: &Array, in_a: &Array, dt_bias_f32: &Array) -> Result<Array> {
-    Ok(C_DECAY.with_borrow_mut(|f| {
-        Ok::<_, mlx_rs::error::Exception>(
-            f(&[neg_exp_a_log.clone(), in_a.clone(), dt_bias_f32.clone()])?.remove(0),
-        )
-    })?)
+    Ok(C_SILU.with_borrow_mut(|f| Ok::<_, mlx_rs::error::Exception>(f(std::slice::from_ref(x))?.remove(0)))?)
 }
 
 #[inline]
 fn fused_hc_down_silu(down: &Array, inv_hc: &Array) -> Result<Array> {
     Ok(C_HC_DOWN_SILU.with_borrow_mut(|f| {
         Ok::<_, mlx_rs::error::Exception>(f(&[down.clone(), inv_hc.clone()])?.remove(0))
-    })?)
-}
-
-#[inline]
-fn fused_hc_inj_w(raw: &Array, inv_hc: &Array, two: &Array) -> Result<Array> {
-    Ok(C_HC_INJ_W.with_borrow_mut(|f| {
-        Ok::<_, mlx_rs::error::Exception>(f(&[raw.clone(), inv_hc.clone(), two.clone()])?.remove(0))
-    })?)
-}
-
-#[inline]
-fn fused_sigmoid_mul(x: &Array, gate: &Array) -> Result<Array> {
-    Ok(C_SIGMOID_MUL.with_borrow_mut(|f| {
-        Ok::<_, mlx_rs::error::Exception>(f(&[x.clone(), gate.clone()])?.remove(0))
     })?)
 }
 
@@ -321,6 +265,68 @@ impl LinearWeight {
         }
     }
 
+    /// Output rows `start..end` as a view of this weight.
+    fn rows(&self, start: i32, end: i32) -> Result<Self> {
+        let part = match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+            } => Self::Quantized {
+                weight: weight.index((start..end, ..)),
+                scales: scales.index((start..end, ..)),
+                biases: biases.index((start..end, ..)),
+                bits: *bits,
+                group_size: *group_size,
+            },
+            Self::Dense { weight_t } => Self::Dense {
+                weight_t: weight_t.index((.., start..end)),
+            },
+        };
+        match &part {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                ..
+            } => eval([weight, scales, biases])?,
+            Self::Dense { weight_t } => eval([weight_t])?,
+        }
+        Ok(part)
+    }
+
+    fn quant_ref(&self) -> Option<QuantRef<'_>> {
+        match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+            } => Some(QuantRef {
+                weight,
+                scales,
+                biases,
+                bits: *bits,
+                group_size: *group_size,
+            }),
+            Self::Dense { .. } => None,
+        }
+    }
+
+    /// Projection of a prompt chunk. Unlike [`Self::forward`], a row may round differently
+    /// from the same row projected alone, exactly as in the reference prefill.
+    fn forward_prompt(&self, x: &Array) -> Result<Array> {
+        if let Some(w) = self.quant_ref() {
+            if let Some(product) = exact::wide_rows_matmul(x, w)? {
+                return Ok(product);
+            }
+        }
+        self.matmul(x)
+    }
+
     fn try_concat(parts: &[LinearWeight]) -> Result<Option<(Self, Vec<i32>)>> {
         Ok(Self::try_concat_aligned(parts, 1)?.map(|(w, s, _)| (w, s)))
     }
@@ -356,7 +362,7 @@ impl LinearWeight {
                         let x2 = x.reshape(&[m, k])?;
                         let rows_per_sg = if use_6b { 4 } else { 2 };
                         let num_groups = (n + rows_per_sg - 1) / rows_per_sg;
-                        let tg_y = num_groups.min(4).max(1);
+                        let tg_y = num_groups.clamp(1, 4);
                         let grid_y = ((num_groups + tg_y - 1) / tg_y) * tg_y;
                         let outputs = [fast::MetalKernelOutput {
                             shape: vec![m, n],
@@ -392,6 +398,22 @@ impl LinearWeight {
                     }
                 }
 
+                self.matmul(x)
+            }
+            Self::Dense { .. } => self.matmul(x),
+        }
+    }
+
+    #[inline]
+    fn matmul(&self, x: &Array) -> Result<Array> {
+        match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+            } => {
                 ops::quantized_matmul(
                     x,
                     weight,
@@ -518,7 +540,8 @@ impl QuantEmbedding {
 
 /// Pre-shifted `1.0 + weight` for Qwen4 zero-centered RMSNorm.
 struct ShiftedNorm {
-    /// Pre-computed `(1.0 + weight)` in BF16.
+    /// Pre-computed `(1.0 + weight)`, kept in FP32: rounding it to BF16 costs up to
+    /// half a ULP on every norm, enough to flip MoE routing and the greedy token.
     /// For grouped norms (`hc_count * hidden`), shape is `[hc_count, hidden]`.
     /// For standard norms, shape is `[D]`.
     w_plus_one: Array,
@@ -530,8 +553,7 @@ impl ShiftedNorm {
         let raw = take_weight(weights, &format!("{name}.weight"))?;
         let shifted = raw
             .as_dtype(Dtype::Float32)?
-            .add(Array::from_f32(1.0))?
-            .as_dtype(Dtype::Bfloat16)?;
+            .add(Array::from_f32(1.0))?;
         let w_plus_one = if let Some(gs) = group_size {
             shifted.reshape(&[-1, gs])?
         } else {
@@ -553,30 +575,26 @@ impl ShiftedNorm {
             grouped.extend_from_slice(&orig_shape[..orig_shape.len() - 1]);
             grouped.push(last / gs);
             grouped.push(gs);
-            let y = fast::rms_norm(x.reshape(&grouped)?, None::<&Array>, eps)?;
-            Ok(y.multiply(&self.w_plus_one)?.reshape(orig_shape)?)
+            let y = fast::rms_norm(
+                x.as_dtype(Dtype::Float32)?.reshape(&grouped)?,
+                None::<&Array>,
+                eps,
+            )?;
+            Ok(y.multiply(&self.w_plus_one)?
+                .reshape(orig_shape)?
+                .as_dtype(x.dtype())?)
         } else {
-            Ok(fast::rms_norm(x, Some(&self.w_plus_one), eps)?)
+            Ok(fast::rms_norm(x, Some(&self.w_plus_one), eps)?.as_dtype(x.dtype())?)
         }
     }
 }
 
-enum HcDownInject {
-    Fused {
-        weight: LinearWeight,
-        split_at: i32,
-        total_unpadded: i32,
-    },
-    Separate {
-        down: LinearWeight,
-        inject: Option<LinearWeight>,
-    },
-}
-
 struct HyperConnWeights {
-    hc_norm: ShiftedNorm,
-    down_inject: HcDownInject,
+    /// Zero-centered norm weight `[8192]`, as stored: the kernels add the 1.0 in FP32.
+    norm_weight: Array,
+    down: LinearWeight,
     up: LinearWeight,
+    inject: Option<LinearWeight>,
 }
 
 impl HyperConnWeights {
@@ -586,49 +604,34 @@ impl HyperConnWeights {
         prefix: &str,
         use_combine: bool,
     ) -> Result<Self> {
-        let h = config.text.hidden_size as i32;
-        let down = LinearWeight::load(weights, config, &format!("{prefix}.input_mix_weight_down"))?;
-        let inject = if use_combine {
-            Some(LinearWeight::load(
-                weights,
-                config,
-                &format!("{prefix}.block_inject_weight"),
-            )?)
-        } else {
-            None
-        };
-        let fuse_hc = std::env::var("VELOX_NO_FUSE_HC").as_deref() != Ok("1");
-        let down_inject = match inject {
-            Some(inj) if fuse_hc => match LinearWeight::try_concat_aligned(&[down, inj], 32)? {
-                Some((fused, splits, total_unpadded)) => HcDownInject::Fused {
-                    weight: fused,
-                    split_at: splits[0],
-                    total_unpadded,
-                },
-                None => HcDownInject::Separate {
-                    down: LinearWeight::load(
-                        weights,
-                        config,
-                        &format!("{prefix}.input_mix_weight_down"),
-                    )?,
-                    inject: Some(LinearWeight::load(
-                        weights,
-                        config,
-                        &format!("{prefix}.block_inject_weight"),
-                    )?),
-                },
-            },
-            Some(inj) => HcDownInject::Separate {
-                down,
-                inject: Some(inj),
-            },
-            None => HcDownInject::Separate { down, inject: None },
-        };
+        let load = |name: &str| LinearWeight::load(weights, config, &format!("{prefix}.{name}"));
         Ok(Self {
-            hc_norm: ShiftedNorm::load(weights, &format!("{prefix}.hc_norm"), Some(h))?,
-            down_inject,
-            up: LinearWeight::load(weights, config, &format!("{prefix}.input_mix_weight_up"))?,
+            norm_weight: take_weight(weights, &format!("{prefix}.hc_norm.weight"))?,
+            down: load("input_mix_weight_down")?,
+            up: load("input_mix_weight_up")?,
+            inject: if use_combine {
+                Some(load("block_inject_weight")?)
+            } else {
+                None
+            },
         })
+    }
+
+    /// `(down, up, inject)` as the hyper-connection kernels read them.
+    fn quantized(&self) -> Result<(QuantRef<'_>, QuantRef<'_>, Option<QuantRef<'_>>)> {
+        let quantized = |w: &LinearWeight| w.quant_ref().is_some_and(|q| {
+            matches!(q.bits, 4 | 5 | 6 | 8) && matches!(q.group_size, 32 | 64)
+        });
+        if !quantized(&self.down)
+            || !quantized(&self.up)
+            || self.inject.as_ref().is_some_and(|w| !quantized(w))
+        {
+            anyhow::bail!("unsupported hyper-connection weights: affine 4/5/6/8-bit, group size 32/64 expected");
+        }
+        let (Some(down), Some(up)) = (self.down.quant_ref(), self.up.quant_ref()) else {
+            anyhow::bail!("hyper-connection weights are not quantized");
+        };
+        Ok((down, up, self.inject.as_ref().and_then(LinearWeight::quant_ref)))
     }
 }
 
@@ -648,24 +651,20 @@ enum LinearInProj {
 
 struct LinearAttnWeights {
     in_proj: LinearInProj,
+    /// The four projections of a prompt chunk, as views of `in_proj` when it is fused.
+    prompt_proj: [LinearWeight; 4],
     out_proj: LinearWeight,
     conv1d_weight: Array,
-    /// Pre-computed `-exp(A_log.f32)`.
-    neg_exp_a_log: Array,
-    /// Pre-cast `dt_bias.f32`.
-    dt_bias_f32: Array,
+    a_log: Array,
+    dt_bias: Array,
     norm_weight: Array,
 }
 
 impl LinearAttnWeights {
     fn load(weights: &HashMap<String, Array>, config: &Qwen4Config, prefix: &str) -> Result<Self> {
-        let neg_exp_a_log = take_weight(weights, &format!("{prefix}.A_log"))?
-            .as_dtype(Dtype::Float32)?
-            .exp()?
-            .negative()?;
-        let dt_bias_f32 = take_weight(weights, &format!("{prefix}.dt_bias"))?
-            .as_dtype(Dtype::Float32)?;
-        eval([&neg_exp_a_log, &dt_bias_f32])?;
+        let a_log = take_weight(weights, &format!("{prefix}.A_log"))?;
+        let dt_bias = take_weight(weights, &format!("{prefix}.dt_bias"))?;
+        eval([&a_log, &dt_bias])?;
         let qkv = LinearWeight::load(weights, config, &format!("{prefix}.in_proj_qkv"))?;
         let z = LinearWeight::load(weights, config, &format!("{prefix}.in_proj_z"))?;
         let a = LinearWeight::load(weights, config, &format!("{prefix}.in_proj_a"))?;
@@ -687,45 +686,53 @@ impl LinearAttnWeights {
         } else {
             LinearInProj::Separate { qkv, z, a, b }
         };
+        let prompt_proj = match &in_proj {
+            LinearInProj::Fused { weight, splits } => [
+                weight.rows(0, splits[0])?,
+                weight.rows(splits[0], splits[1])?,
+                weight.rows(splits[1], splits[2])?,
+                weight.rows(splits[2], splits[2] + (splits[2] - splits[1]))?,
+            ],
+            LinearInProj::Separate { .. } => [
+                LinearWeight::load(weights, config, &format!("{prefix}.in_proj_qkv"))?,
+                LinearWeight::load(weights, config, &format!("{prefix}.in_proj_z"))?,
+                LinearWeight::load(weights, config, &format!("{prefix}.in_proj_a"))?,
+                LinearWeight::load(weights, config, &format!("{prefix}.in_proj_b"))?,
+            ],
+        };
         Ok(Self {
             in_proj,
+            prompt_proj,
             out_proj: LinearWeight::load(weights, config, &format!("{prefix}.out_proj"))?,
             conv1d_weight: take_weight(weights, &format!("{prefix}.conv1d.weight"))?,
-            neg_exp_a_log,
-            dt_bias_f32,
+            a_log,
+            dt_bias,
             norm_weight: take_weight(weights, &format!("{prefix}.norm.weight"))?,
         })
     }
 
-    /// Fused `[qkv | z | a | b]` row `[1, T, 12352]`, read in place by the DeltaNet kernels.
+    /// `[qkv | z | a | b]` rows `[1, T, 12352]`, each with the bits of a one-token projection.
     #[inline]
-    fn project_fused_raw(&self, x: &Array) -> Result<Option<Array>> {
-        if let LinearInProj::Fused {
-            weight,
-            splits: [8192, 12288, 12320],
-        } = &self.in_proj
-        {
-            return Ok(Some(weight.forward(x)?));
+    fn project_rows(&self, x: &Array) -> Result<Array> {
+        match &self.in_proj {
+            LinearInProj::Fused { weight, .. } => weight.forward(x),
+            LinearInProj::Separate { qkv, z, a, b } => Ok(ops::concatenate(
+                &[qkv.forward(x)?, z.forward(x)?, a.forward(x)?, b.forward(x)?],
+                -1,
+            )?),
         }
-        Ok(None)
     }
 
+    /// `[qkv, z, a, b]` of a prompt chunk, projected one weight at a time.
     #[inline]
-    fn project_inputs(&self, x: &Array) -> Result<(Array, Array, Array, Array)> {
-        match &self.in_proj {
-            LinearInProj::Fused { weight, splits } => {
-                let all = weight.forward(x)?;
-                let mut parts = all.split_at_indices(splits, -1)?;
-                let b = parts.pop().unwrap();
-                let a = parts.pop().unwrap();
-                let z = parts.pop().unwrap();
-                let qkv = parts.pop().unwrap();
-                Ok((qkv, z, a, b))
-            }
-            LinearInProj::Separate { qkv, z, a, b } => {
-                Ok((qkv.forward(x)?, z.forward(x)?, a.forward(x)?, b.forward(x)?))
-            }
-        }
+    fn project_prompt(&self, x: &Array) -> Result<[Array; 4]> {
+        let [qkv, z, a, b] = &self.prompt_proj;
+        Ok([
+            qkv.forward_prompt(x)?,
+            z.forward_prompt(x)?,
+            a.forward_prompt(x)?,
+            b.forward_prompt(x)?,
+        ])
     }
 }
 
@@ -745,6 +752,8 @@ enum FullInProj {
 
 struct FullAttnWeights {
     in_proj: FullInProj,
+    /// `[q, k, v, index_qk]` on their own: prompt chunks round each product separately.
+    prompt_proj: [LinearWeight; 4],
     o_proj: LinearWeight,
     q_norm: ShiftedNorm,
     k_norm: ShiftedNorm,
@@ -785,8 +794,28 @@ impl FullAttnWeights {
                 index_qk: idx_qk,
             }
         };
+        let prompt_proj = match &in_proj {
+            FullInProj::Fused { weight, splits } => {
+                let text = &config.text;
+                let index_rows =
+                    (text.indexer_n_heads + text.indexer_kv_heads) * text.indexer_head_dim;
+                [
+                    weight.rows(0, splits[0])?,
+                    weight.rows(splits[0], splits[1])?,
+                    weight.rows(splits[1], splits[2])?,
+                    weight.rows(splits[2], splits[2] + index_rows as i32)?,
+                ]
+            }
+            FullInProj::Separate { .. } => [
+                LinearWeight::load(weights, config, &format!("{prefix}.q_proj"))?,
+                LinearWeight::load(weights, config, &format!("{prefix}.k_proj"))?,
+                LinearWeight::load(weights, config, &format!("{prefix}.v_proj"))?,
+                LinearWeight::load(weights, config, &format!("{idx_prefix}.index_qk_proj"))?,
+            ],
+        };
         Ok(Self {
             in_proj,
+            prompt_proj,
             o_proj: LinearWeight::load(weights, config, &format!("{prefix}.o_proj"))?,
             q_norm: ShiftedNorm::load(weights, &format!("{prefix}.q_norm"), None)?,
             k_norm: ShiftedNorm::load(weights, &format!("{prefix}.k_norm"), None)?,
@@ -795,8 +824,19 @@ impl FullAttnWeights {
         })
     }
 
+    /// `(q, k, v, index_qk)` of `x`; rows outside a prompt chunk get the bits of a
+    /// one-token projection.
     #[inline]
-    fn project_inputs(&self, x: &Array) -> Result<(Array, Array, Array, Array)> {
+    fn project_inputs(&self, x: &Array, prompt: bool) -> Result<(Array, Array, Array, Array)> {
+        if prompt {
+            let [q, k, v, index_qk] = &self.prompt_proj;
+            return Ok((
+                q.forward_prompt(x)?,
+                k.forward_prompt(x)?,
+                v.forward_prompt(x)?,
+                index_qk.forward_prompt(x)?,
+            ));
+        }
         match &self.in_proj {
             FullInProj::Fused { weight, splits } => {
                 let all = weight.forward(x)?;
@@ -817,6 +857,276 @@ impl FullAttnWeights {
     }
 }
 
+/// Whether the one-token passes seeing `first` to `last` keys all take the MLX attention
+/// kernel that a single `last - first + 1` row pass takes. MLX switches kernel above eight
+/// rows, and its key partitioning at these lengths (`sdpa_vector_2pass`, MLX 0.32).
+fn sdpa_rows_share_a_plan(first: i32, last: i32) -> bool {
+    const BOUNDARIES: [i32; 8] = [1024, 1025, 4096, 8193, 16384, 32769, 65536, 65537];
+    last - first < 8 && !BOUNDARIES.iter().any(|&b| first < b && b <= last)
+}
+
+/// Qwen Sparse Attention: each query reads its best complete key blocks plus the tail.
+struct SparseSelection<'a> {
+    /// Rotated index queries `[1, heads, T, D]`.
+    index_queries: &'a Array,
+    /// FP32 rotated block keys `[1, blocks, D]`.
+    pooled: &'a Array,
+    ratio: i32,
+    block_topk: i32,
+}
+
+impl SparseSelection<'_> {
+    /// FP32 block scores `[1, rows, blocks]` of rows `start..end`.
+    fn scores(&self, start: i32, end: i32, blocks: i32) -> Result<Array> {
+        let shape = self.index_queries.shape();
+        let (heads, dim, rows) = (shape[1], shape[3], end - start);
+        let queries = self
+            .index_queries
+            .index((.., .., start..end, ..))
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[1, rows * heads, dim])?
+            .as_dtype(Dtype::Float32)?;
+        let keys = self
+            .pooled
+            .index((.., ..blocks, ..))
+            .transpose_axes(&[0, 2, 1])?;
+        let scores = ops::matmul(queries, keys)?.reshape(&[1, rows, heads, blocks])?;
+        Ok(ops::maximum(scores, Array::from_f32(0.0))?
+            .sum_axis(2, false)?
+            .divide(Array::from_f32((dim as f32).sqrt()))?)
+    }
+
+    /// The `block_topk` best blocks of each row in key order, `[1, rows, block_topk]`.
+    fn best_blocks(&self, scores: &Array) -> Result<Array> {
+        let best = ops::argpartition_axis(scores, -self.block_topk, -1)?
+            .index((.., .., -self.block_topk..))
+            .as_dtype(Dtype::Int32)?;
+        Ok(ops::sort_axis(best, -1)?)
+    }
+
+    /// Tokens of `blocks` `[1, rows, n]` as `[1, rows, n * ratio]`.
+    fn tokens(&self, blocks: &Array) -> Result<Array> {
+        let (rows, n) = (blocks.shape()[1], blocks.shape()[2]);
+        Ok(blocks
+            .reshape(&[1, rows, n, 1])?
+            .multiply(Array::from_int(self.ratio))?
+            .add(ops::arange::<_, i32>(0, self.ratio, 1)?)?
+            .reshape(&[1, rows, n * self.ratio])?)
+    }
+
+    /// Attention of one-token row `row` over its own prefix, `[1, H, 1, D]`.
+    fn decode_row(
+        &self,
+        exact: &ExactKernels,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        row: i32,
+    ) -> Result<Array> {
+        let visible = k.shape()[2] - q.shape()[2] + row + 1;
+        let blocks = visible / self.ratio;
+        let query = q.index((.., .., row..row + 1, ..));
+        let keys = k.index((.., .., ..visible, ..));
+        let values = v.index((.., .., ..visible, ..));
+        if blocks <= self.block_topk {
+            return Ok(fast::scaled_dot_product_attention(
+                query, keys, values, scale, None, None,
+            )?);
+        }
+        let scores = self.head_scores(row, row + 1, blocks)?;
+        let head_dim = self.index_queries.shape()[3];
+        let mask =
+            match exact.qsa_select_mask(&scores, head_dim, visible, self.ratio, self.block_topk)? {
+                Some(mask) => mask,
+                None => self.key_mask(&scores, visible - 1, visible)?,
+            };
+        Ok(fast::scaled_dot_product_attention(
+            query,
+            keys,
+            values,
+            scale,
+            Some(fast::ScaledDotProductAttentionMask::Array(&mask)),
+            None,
+        )?)
+    }
+
+    /// Attention of a narrow prompt chunk, every key read under one mask, `[1, H, T, D]`.
+    fn masked_rows(&self, q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
+        let (rows, key_len) = (q.shape()[2], k.shape()[2]);
+        let scores = self.head_scores(0, rows, self.pooled.shape()[1])?;
+        let mask = self.key_mask(&scores, key_len - rows, key_len)?;
+        Ok(fast::scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            scale,
+            Some(fast::ScaledDotProductAttentionMask::Array(&mask)),
+            None,
+        )?)
+    }
+
+    /// FP32 products `[1, heads, rows, blocks]` of rows `start..end`, as one product per head.
+    fn head_scores(&self, start: i32, end: i32, blocks: i32) -> Result<Array> {
+        let queries = self
+            .index_queries
+            .index((.., .., start..end, ..))
+            .as_dtype(Dtype::Float32)?;
+        let keys = self
+            .pooled
+            .index((.., ..blocks, ..))
+            .reshape(&[1, 1, blocks, -1])?
+            .transpose_axes(&[0, 1, 3, 2])?;
+        Ok(ops::matmul(&queries, &keys)?)
+    }
+
+    /// Keys `[1, 1, rows, key_len]` read by the rows at positions `past..`.
+    fn key_mask(&self, head_scores: &Array, past: i32, key_len: i32) -> Result<Array> {
+        let (rows, blocks) = (head_scores.shape()[2], head_scores.shape()[3]);
+        let head_dim = self.index_queries.shape()[3];
+        let ends =
+            ops::arange::<_, i32>(past + 1, past + 1 + rows, 1)?.reshape(&[1, rows, 1])?;
+        let complete = ends.floor_divide(Array::from_int(self.ratio))?;
+        let scores = ops::maximum(head_scores, Array::from_f32(0.0))?
+            .sum_axis(1, false)?
+            .divide(Array::from_f32((head_dim as f32).sqrt()))?;
+        let block_ids = ops::arange::<_, i32>(0, blocks, 1)?.reshape(&[1, 1, blocks])?;
+        let scores = ops::select(
+            block_ids.lt(&complete)?,
+            scores,
+            Array::from_f32(f32::NEG_INFINITY),
+        )?;
+        let best = ops::argpartition_axis(scores, -self.block_topk, -1)?
+            .index((.., .., -self.block_topk..));
+        let hits = ops::zeros_dtype(&[1, rows, blocks], Dtype::Bool)?.put_along_axis(
+            &best,
+            Array::from_bool(true),
+            -1,
+        )?;
+        let keys = ops::arange::<_, i32>(0, key_len, 1)?.reshape(&[1, 1, key_len])?;
+        let block_of_key = ops::minimum(
+            keys.floor_divide(Array::from_int(self.ratio))?,
+            Array::from_int(blocks - 1),
+        )?;
+        let in_block = hits
+            .take_axis(&block_of_key.reshape(&[-1])?, 2)?
+            .logical_and(&keys.lt(Array::from_int(blocks * self.ratio))?)?;
+        let causal = keys.lt(&ends)?;
+        let tail = keys
+            .ge(&complete.multiply(Array::from_int(self.ratio))?)?
+            .logical_and(&causal)?;
+        let sparse = complete.gt(Array::from_int(self.block_topk))?;
+        Ok(ops::select(&sparse, in_block.logical_or(&tail)?, &causal)?
+            .reshape(&[1, 1, rows, key_len])?)
+    }
+
+    /// Attention of prompt rows `start..`, `[1, H, rows, D]`.
+    fn prompt_rows(
+        &self,
+        exact: &ExactKernels,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        start: i32,
+    ) -> Result<Array> {
+        let (end, key_len) = (q.shape()[2], k.shape()[2]);
+        // Long prompts run in fewer rows at a time, to bound the FP32 score sheet.
+        let step = match key_len {
+            ..=32_768 => 4096,
+            32_769..=65_536 => 2048,
+            _ => 1024,
+        };
+        let mut parts = Vec::new();
+        let mut from = start;
+        while from < end {
+            let to = (from + step).min(end);
+            let first = key_len - end + from;
+            let query = q.index((.., .., from..to, ..));
+            let blocks = self.prompt_blocks(from, to, first)?;
+            parts.push(if to - from >= exact::QSA_KERNEL_MIN_ROWS {
+                exact.qsa_attention(&query, k, v, &blocks.as_dtype(Dtype::Uint32)?, first)?
+            } else {
+                self.gathered_rows(&query, k, v, &blocks, first)?
+            });
+            from = to;
+        }
+        Ok(ops::concatenate(&parts, 2)?)
+    }
+
+    /// Blocks read by prompt rows `start..end`, whose first row sits at position `first`.
+    fn prompt_blocks(&self, start: i32, end: i32, first: i32) -> Result<Array> {
+        let (rows, blocks) = (end - start, self.pooled.shape()[1]);
+        let complete = ops::arange::<_, i32>(first + 1, first + 1 + rows, 1)?
+            .reshape(&[1, rows, 1])?
+            .floor_divide(Array::from_int(self.ratio))?;
+        let block_ids = ops::arange::<_, i32>(0, blocks, 1)?.reshape(&[1, 1, blocks])?;
+        self.best_blocks(&ops::select(
+            block_ids.lt(&complete)?,
+            self.scores(start, end, blocks)?,
+            Array::from_f32(f32::NEG_INFINITY),
+        )?)
+    }
+
+    /// Attention of a handful of prompt rows over a gathered copy of their keys, with the
+    /// FP32 scores and softmax and the BF16 output of the reference.
+    fn gathered_rows(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        blocks: &Array,
+        first: i32,
+    ) -> Result<Array> {
+        let (heads, rows, dim) = (q.shape()[1], q.shape()[2], q.shape()[3]);
+        let n_kv = k.shape()[1];
+        let visible =
+            ops::arange::<_, i32>(first + 1, first + 1 + rows, 1)?.reshape(&[1, rows, 1])?;
+        let tokens = self.tokens(blocks)?;
+        let tail = visible
+            .floor_divide(Array::from_int(self.ratio))?
+            .multiply(Array::from_int(self.ratio))?
+            .add(ops::arange::<_, i32>(0, self.ratio - 1, 1)?)?;
+        let keep = ops::concatenate(
+            &[
+                ops::ones_dtype(tokens.shape(), Dtype::Bool)?,
+                tail.lt(&visible)?,
+            ],
+            -1,
+        )?;
+        let picked = ops::select(
+            &keep,
+            ops::concatenate(&[tokens, tail], -1)?,
+            Array::from_int(0),
+        )?;
+        let count = picked.shape()[2];
+        let flat = picked.reshape(&[-1])?;
+        let gather = |cache: &Array| -> Result<Array> {
+            Ok(cache
+                .take_axis(&flat, 2)?
+                .reshape(&[n_kv, rows, count, dim])?
+                .transpose_axes(&[1, 0, 2, 3])?)
+        };
+        let query = q
+            .index(0)
+            .transpose_axes(&[1, 0, 2])?
+            .reshape(&[rows, n_kv, heads / n_kv, dim])?
+            .as_dtype(Dtype::Float32)?;
+        let keys = gather(k)?
+            .as_dtype(Dtype::Float32)?
+            .transpose_axes(&[0, 1, 3, 2])?;
+        let scores = ops::matmul(&query, &keys)?.divide(Array::from_f32((dim as f32).sqrt()))?;
+        let scores = ops::select(
+            &keep.reshape(&[rows, 1, 1, count])?,
+            &scores,
+            Array::from_f32(f32::MIN),
+        )?;
+        let weights = ops::softmax_axis(&scores, -1, false)?.as_dtype(q.dtype())?;
+        Ok(ops::matmul(&weights, &gather(v)?)?
+            .reshape(&[1, rows, heads, dim])?
+            .transpose_axes(&[0, 2, 1, 3])?)
+    }
+}
+
 enum AttnWeights {
     Linear(LinearAttnWeights),
     Full(FullAttnWeights),
@@ -834,9 +1144,13 @@ enum SharedGateUp {
 
 struct MoeWeights {
     gate: LinearWeight,
+    /// `[experts, hidden]` weight of a dense BF16 router, read row by row in decode passes.
+    gate_rows: Option<Array>,
     switch_gate_up: SwitchGateUp,
     switch_down: GatherQuantWeight,
     shared_gate_up: SharedGateUp,
+    /// Shared-expert gate and up projections of a prompt chunk, as views of the fused weight.
+    shared_prompt: [LinearWeight; 2],
     shared_down: LinearWeight,
     shared_expert_gate: LinearWeight,
 }
@@ -861,9 +1175,13 @@ impl MoeWeights {
         let sh_g = LinearWeight::load(weights, config, &format!("{prefix}.shared_expert.gate_proj"))?;
         let sh_u = LinearWeight::load(weights, config, &format!("{prefix}.shared_expert.up_proj"))?;
         let fuse_sh = std::env::var("VELOX_NO_FUSE_SH").as_deref() != Ok("1");
+        let mut shared_split = 0;
         let shared_gate_up = if fuse_sh {
             match LinearWeight::try_concat(&[sh_g, sh_u])? {
-                Some((fused, _)) => SharedGateUp::Fused(fused),
+                Some((fused, splits)) => {
+                    shared_split = splits[0];
+                    SharedGateUp::Fused(fused)
+                }
                 None => SharedGateUp::Separate(
                     LinearWeight::load(weights, config, &format!("{prefix}.shared_expert.gate_proj"))?,
                     LinearWeight::load(weights, config, &format!("{prefix}.shared_expert.up_proj"))?,
@@ -872,8 +1190,27 @@ impl MoeWeights {
         } else {
             SharedGateUp::Separate(sh_g, sh_u)
         };
+        let shared_prompt = match &shared_gate_up {
+            SharedGateUp::Fused(fused) => [
+                fused.rows(0, shared_split)?,
+                fused.rows(shared_split, 2 * shared_split)?,
+            ],
+            SharedGateUp::Separate(..) => [
+                LinearWeight::load(weights, config, &format!("{prefix}.shared_expert.gate_proj"))?,
+                LinearWeight::load(weights, config, &format!("{prefix}.shared_expert.up_proj"))?,
+            ],
+        };
+        let gate = LinearWeight::load(weights, config, &format!("{prefix}.gate"))?;
+        let gate_rows = match &gate {
+            LinearWeight::Dense { .. } => {
+                let weight = take_weight(weights, &format!("{prefix}.gate.weight"))?;
+                (weight.dtype() == Dtype::Bfloat16).then_some(weight)
+            }
+            LinearWeight::Quantized { .. } => None,
+        };
         Ok(Self {
-            gate: LinearWeight::load(weights, config, &format!("{prefix}.gate"))?,
+            gate,
+            gate_rows,
             switch_gate_up,
             switch_down: GatherQuantWeight::load(
                 weights,
@@ -881,6 +1218,7 @@ impl MoeWeights {
                 &format!("{prefix}.switch_mlp.down_proj"),
             )?,
             shared_gate_up,
+            shared_prompt,
             shared_down: LinearWeight::load(
                 weights,
                 config,
@@ -937,7 +1275,6 @@ impl MtpWeights {
         if !weights.contains_key("mtp.fc_embedding.weight") {
             return Ok(None);
         }
-        let h = config.text.hidden_size as i32;
         let p = "mtp.layers.0";
         let layer = DecoderLayerWeights {
             attn_hc: HyperConnWeights::load(
@@ -988,18 +1325,7 @@ fn take_weight(weights: &HashMap<String, Array>, key: &str) -> Result<Array> {
 // ---------------------------------------------------------------------------
 
 struct Qwen4Kernels {
-    delta_decode: fast::MetalKernel,
-    delta_verify: fast::MetalKernel,
     delta_prefill: fast::MetalKernel,
-    delta_conv_qkv: fast::MetalKernel,
-    rms_norm_gated: fast::MetalKernel,
-    routed_sum: fast::MetalKernel,
-    hc_norm: fast::MetalKernel,
-    hc_inject_norm: fast::MetalKernel,
-    hc_down_inj_8b: fast::MetalKernel,
-    hc_up_mix_8b: fast::MetalKernel,
-    moe_router_topk: fast::MetalKernel,
-    moe_combine: fast::MetalKernel,
 }
 
 impl Qwen4Kernels {
@@ -1018,77 +1344,11 @@ impl Qwen4Kernels {
             .map_err(|e| anyhow!("MetalKernel({name}): {e}"))
         };
         Ok(Self {
-            delta_decode: make(
-                "qwen4_delta_decode",
-                &["q", "k", "v", "all_proj", "neg_exp_a", "dt_bias", "state"],
-                &["out", "next"],
-                include_str!("delta.metal"),
-            )?,
-            delta_verify: make(
-                "qwen4_delta_verify",
-                &["q", "k", "v", "all_proj", "neg_exp_a", "dt_bias", "state"],
-                &["out", "snaps"],
-                include_str!("delta_verify.metal"),
-            )?,
             delta_prefill: make(
                 "qwen4_delta_prefill",
                 &["q", "k", "v", "g", "beta", "state_in"],
                 &["y", "state_out"],
                 include_str!("prefill.metal"),
-            )?,
-            delta_conv_qkv: make(
-                "qwen4_delta_conv_qkv",
-                &["conv_state", "all_proj", "conv_w"],
-                &["q_out", "k_out", "v_out"],
-                include_str!("delta_conv_qkv.metal"),
-            )?,
-            rms_norm_gated: make(
-                "qwen4_rms_norm_gated",
-                &["y", "z_src", "weight"],
-                &["out"],
-                include_str!("rms_norm_gated.metal"),
-            )?,
-            routed_sum: make(
-                "qwen4_routed_sum",
-                &["projected", "order", "scores"],
-                &["result"],
-                include_str!("routed_sum.metal"),
-            )?,
-            hc_norm: make(
-                "qwen4_hc_norm",
-                &["x", "w"],
-                &["out"],
-                include_str!("hc_norm.metal"),
-            )?,
-            hc_inject_norm: make(
-                "qwen4_hc_inject_norm",
-                &["prev_hidden", "branch", "inj_w", "norm_w"],
-                &["new_hidden", "normed"],
-                include_str!("hc_inject_norm.metal"),
-            )?,
-            hc_down_inj_8b: make(
-                "qwen4_hc_down_inj_8b",
-                &["x", "w", "scales", "biases"],
-                &["down_out", "inj_out"],
-                include_str!("hc_down_inj_8b.metal"),
-            )?,
-            hc_up_mix_8b: make(
-                "qwen4_hc_up_mix_8b",
-                &["down", "normed", "w", "scales", "biases"],
-                &["out"],
-                include_str!("hc_up_mix_8b.metal"),
-            )?,
-            moe_router_topk: make(
-                "qwen4_moe_router_topk",
-                &["logits"],
-                &["indices", "scores"],
-                include_str!("moe_router_topk.metal"),
-            )?,
-            moe_combine: make(
-                "qwen4_moe_combine",
-                &["projected", "scores", "sh_down", "sh_gate"],
-                &["out"],
-                include_str!("moe_combine.metal"),
             )?,
         })
     }
@@ -1306,13 +1566,6 @@ impl Qwen4Cache {
         })
     }
 
-    fn mtp_offset(&self) -> i32 {
-        match &self.mtp_state {
-            LayerState::Full { offset, .. } => *offset,
-            _ => 0,
-        }
-    }
-
     /// Collect all live GPU arrays in this cache so `eval` / `async_eval`
     /// materializes them cleanly and prevents lazy graph accumulation.
     fn collect_arrays<'a>(&'a self, out: &mut Vec<&'a Array>) {
@@ -1452,24 +1705,32 @@ impl Qwen4PrefixPool {
 struct Qwen4Model {
     config: Qwen4Config,
     kernels: Qwen4Kernels,
+    exact: ExactKernels,
+    /// `1 / theta^(2i / rope_dims)`, rounded by the same GPU ops as the reference.
+    inv_freq: Array,
     embed_tokens: QuantEmbedding,
     layers: Vec<DecoderLayerWeights>,
     ple: Option<PleWeights>,
     final_mixer: HyperConnWeights,
     lm_head: LinearWeight,
     mtp: Option<MtpWeights>,
-    /// Pre-computed constant scalars & L2-norm weights for fused `fast::rms_norm`.
+    /// `1 / hc_count`.
     inv_hc_bf16: Array,
-    two_bf16: Array,
-    q_l2_weight_bf16: Array,
-    k_l2_weight_bf16: Array,
-    q_l2_eps: f32,
 }
 
 impl Qwen4Model {
     fn load(model_dir: &Path) -> Result<Self> {
         let config = Qwen4Config::from_dir(model_dir)?;
+        exact::check_layout(&config.text)?;
         let kernels = Qwen4Kernels::new()?;
+        let exact = ExactKernels::new()?;
+        let rope_dims = config.rope_dims();
+        let exponents = ops::arange::<_, i32>(0, rope_dims, 2)?
+            .as_dtype(Dtype::Float32)?
+            .divide(Array::from_f32(rope_dims as f32))?;
+        let inv_freq = Array::from_f32(1.0)
+            .divide(Array::from_f32(config.text.rope_theta).power(exponents)?)?;
+        eval([&inv_freq])?;
 
         let index_path = model_dir.join("model.safetensors.index.json");
         let shard_files: Vec<PathBuf> = if index_path.is_file() {
@@ -1506,6 +1767,9 @@ impl Qwen4Model {
             }
         }
         let tensor_count = weights.len();
+        // Safetensors are read on first use. Left alone, that is one tensor at a time during
+        // the first prompt; asked for together, the disk serves them in parallel.
+        async_eval(weights.values())?;
 
         let embed_tokens =
             QuantEmbedding::load(&weights, &config, "language_model.model.embed_tokens")?;
@@ -1566,26 +1830,7 @@ impl Qwen4Model {
 
         let hc = config.text.hc_count as f32;
         let inv_hc_bf16 = Array::from_f32(1.0 / hc).as_dtype(Dtype::Bfloat16)?;
-        let two_bf16 = Array::from_f32(2.0).as_dtype(Dtype::Bfloat16)?;
-
-        // Fused DeltaNet L2-norm via fast::rms_norm(x, weight, eps / D):
-        // fast::rms_norm(x, w, 1e-6/128) = x * sqrt(128) / sqrt(sum(x^2) + 1e-6) * w
-        // -> for K (scale=1): w = 1/sqrt(128)
-        // -> for Q (scale=1/sqrt(128)): w = 1/128
-        let dk = config.text.linear_key_head_dim as i32;
-        let q_scale = 1.0f32 / (dk as f32);
-        let k_scale = (dk as f32).sqrt().recip();
-        let q_l2_weight_bf16 =
-            ops::full::<f32>(&[dk], Array::from_f32(q_scale))?.as_dtype(Dtype::Bfloat16)?;
-        let k_l2_weight_bf16 =
-            ops::full::<f32>(&[dk], Array::from_f32(k_scale))?.as_dtype(Dtype::Bfloat16)?;
-        let q_l2_eps = 1e-6 / (dk as f32);
-        eval([
-            &inv_hc_bf16,
-            &two_bf16,
-            &q_l2_weight_bf16,
-            &k_l2_weight_bf16,
-        ])?;
+        eval([&inv_hc_bf16])?;
 
         tracing::info!(
             "Qwen4-MoE pre-bound: {} tensors, layers={}, ple_layer={:?}, mtp={}",
@@ -1598,6 +1843,8 @@ impl Qwen4Model {
         Ok(Self {
             config,
             kernels,
+            exact,
+            inv_freq,
             embed_tokens,
             layers,
             ple,
@@ -1605,10 +1852,6 @@ impl Qwen4Model {
             lm_head,
             mtp,
             inv_hc_bf16,
-            two_bf16,
-            q_l2_weight_bf16,
-            k_l2_weight_bf16,
-            q_l2_eps,
         })
     }
 
@@ -1679,248 +1922,32 @@ impl Qwen4Model {
         }))
     }
 
-    #[inline]
-    fn rms_norm_gated(&self, x: &Array, gate: &Array, weight: &Array) -> Result<Array> {
-        let eps = self.config.text.rms_norm_eps;
-        if self.config.text.output_gate_type == "sigmoid"
-            && (eps - 1e-6).abs() < 1e-9
-            && x.dtype() == Dtype::Bfloat16
-            && gate.dtype() == Dtype::Bfloat16
-            && x.shape().len() == 3
-            && x.shape()[1] == 32
-            && x.shape()[2] == 128
-        {
-            let t = x.shape()[0];
-            let out_spec = [fast::MetalKernelOutput {
-                shape: vec![1, t, 4096],
-                dtype: Dtype::Bfloat16,
-            }];
-            return Ok(unsafe {
-                self.kernels.rms_norm_gated.apply(
-                    &[x.clone(), gate.clone(), weight.clone()],
-                    &out_spec,
-                    (128, 32, t),
-                    (128, 1, 1),
-                    Default::default(),
-                )
-            }
-            .map_err(|e| anyhow!("rms_norm_gated: {e}"))?
-            .remove(0));
-        }
-        let y = fast::rms_norm(x, Some(weight), eps)?;
-        if self.config.text.output_gate_type == "sigmoid" {
-            fused_sigmoid_mul(&y, gate)?.reshape(&[1, x.shape()[0], 4096]).map_err(Into::into)
-        } else {
-            Ok(y.multiply(fused_silu(gate)?)?.reshape(&[1, x.shape()[0], 4096])?)
-        }
-    }
-
-    /// Hyper-connection stream mixer (`Qwen4ExpGatedResidual`) given already-normed `[1, T, 8192]`.
-    #[inline]
-    fn hyper_connection_from_normed(
-        &self,
-        normed: &Array,
-        hc_w: &HyperConnWeights,
-    ) -> Result<(Array, Option<Array>)> {
-        // Ultra-fast 2-kernel fused Hyper-Connection path for T in 1..=4:
-        // replaces 6 separate kernels (down, split, silu, up, mix, inj_w) with 2 zero-intermediate kernels!
-        let t_seq = normed.size() as i32 / 8192;
-        if let (
-            HcDownInject::Fused {
-                weight:
-                    LinearWeight::Quantized {
-                        weight: dw,
-                        scales: ds,
-                        biases: db,
-                        bits: 8,
-                        group_size: 64,
-                    },
-                split_at: 256,
-                total_unpadded: 260,
-            },
-            LinearWeight::Quantized {
-                weight: uw,
-                scales: us,
-                biases: ub,
-                bits: 8,
-                group_size: 64,
-            },
-        ) = (&hc_w.down_inject, &hc_w.up)
-        {
-            if (1..=4).contains(&t_seq)
-                && normed.dtype() == Dtype::Bfloat16
-                && normed.shape().last() == Some(&8192)
-                && std::env::var("VELOX_DISABLE_HC_FUSED").as_deref() != Ok("1")
-            {
-                let normed_2d = normed.reshape(&[t_seq, 8192])?;
-                let di_outs = [
-                    fast::MetalKernelOutput {
-                        shape: vec![t_seq, 256],
-                        dtype: Dtype::Bfloat16,
-                    },
-                    fast::MetalKernelOutput {
-                        shape: vec![1, t_seq, 4],
-                        dtype: Dtype::Bfloat16,
-                    },
-                ];
-                let mut di_res = unsafe {
-                    self.kernels.hc_down_inj_8b.apply(
-                        &[normed_2d.clone(), dw.clone(), ds.clone(), db.clone()],
-                        &di_outs,
-                        (128, 260, 1),
-                        (128, 1, 1),
-                        Default::default(),
-                    )
-                }
-                .map_err(|e| anyhow!("hc_down_inj_8b: {e}"))?;
-                let down_silu = di_res.remove(0);
-                let inj_w = di_res.remove(0);
-
-                let mix_out = [fast::MetalKernelOutput {
-                    shape: vec![1, t_seq, 2048],
-                    dtype: Dtype::Bfloat16,
-                }];
-                let mixed = unsafe {
-                    self.kernels.hc_up_mix_8b.apply(
-                        &[down_silu, normed_2d, uw.clone(), us.clone(), ub.clone()],
-                        &mix_out,
-                        (32, 2048, 1),
-                        (32, 4, 1),
-                        Default::default(),
-                    )
-                }
-                .map_err(|e| anyhow!("hc_up_mix_8b: {e}"))?
-                .remove(0);
-
-                return Ok((mixed, Some(inj_w)));
-            }
-        }
-
-        let (down, raw_inj) = match &hc_w.down_inject {
-            HcDownInject::Fused {
-                weight,
-                split_at,
-                total_unpadded,
-            } => {
-                let di = weight.forward(normed)?;
-                let mut parts = di.split_at_indices(&[*split_at, *total_unpadded], -1)?;
-                let _pad = parts.pop();
-                let raw_inj = parts.pop().unwrap();
-                let down = parts.pop().unwrap();
-                (down, Some(raw_inj))
-            }
-            HcDownInject::Separate { down, inject } => {
-                let d = down.forward(normed)?;
-                let r = match inject {
-                    Some(inj) => Some(inj.forward(normed)?),
-                    None => None,
-                };
-                (d, r)
-            }
-        };
-
-        let up = hc_w
-            .up
-            .forward(&fused_hc_down_silu(&down, &self.inv_hc_bf16)?)?;
-        let mixed = fused_hc_mix(&up, normed)?;
-        let inj_w = match raw_inj {
-            Some(raw) => Some(fused_hc_inj_w(&raw, &self.inv_hc_bf16, &self.two_bf16)?),
-            None => None,
-        };
-        Ok((mixed, inj_w))
-    }
-
-    /// Hyper-connection stream mixer (`Qwen4ExpGatedResidual`).
+    /// Hyper-connection stream mixer (`Qwen4ExpGatedResidual`) of `[1, T, 8192]`, after the
+    /// previous block's pending `(branch, inj_w)` residual write.
+    /// Returns `(written_stream, mixed, inj_w)`.
     #[inline]
     fn hyper_connection(
         &self,
-        hyper_input: &Array,
-        hc_w: &HyperConnWeights,
-    ) -> Result<(Array, Option<Array>)> {
-        let eps = self.config.text.rms_norm_eps;
-
-        let normed = if hyper_input.dtype() == Dtype::Bfloat16
-            && hc_w.hc_norm.group_size == Some(2048)
-            && hyper_input.shape().last() == Some(&8192)
-            && (eps - 1e-6).abs() < 1e-9
-        {
-            let t = hyper_input.size() as i32 / 8192;
-            let out_spec = [fast::MetalKernelOutput {
-                shape: hyper_input.shape().to_vec(),
-                dtype: Dtype::Bfloat16,
-            }];
-            // SAFETY: x is [1, T, 8192] bf16, w is [4, 2048] bf16, 256 threads * 8 = 2048.
-            unsafe {
-                self.kernels.hc_norm.apply(
-                    &[hyper_input.clone(), hc_w.hc_norm.w_plus_one.clone()],
-                    &out_spec,
-                    (256, 4, t),
-                    (256, 1, 1),
-                    Default::default(),
-                )
-            }
-            .map_err(|e| anyhow!("hc_norm kernel: {e}"))?
-            .remove(0)
-        } else {
-            hc_w.hc_norm.forward(hyper_input, eps)?
-        };
-
-        self.hyper_connection_from_normed(&normed, hc_w)
-    }
-
-    /// Fused previous-block `inject_residual` + next-block `hyper_connection` (`hc_inject_norm`).
-    /// Saves 79 full-width Metal kernel launches and 79 x 64 KB DRAM round-trips per pass!
-    #[inline]
-    fn inject_and_hc(
-        &self,
-        prev_hidden: &Array,
-        branch: &Array,
-        inj_w: &Array,
-        next_hc: &HyperConnWeights,
+        stream: &Array,
+        write: Option<(&Array, &Array)>,
+        w: &HyperConnWeights,
     ) -> Result<(Array, Array, Option<Array>)> {
-        let eps = self.config.text.rms_norm_eps;
-        if prev_hidden.dtype() == Dtype::Bfloat16
-            && branch.dtype() == Dtype::Bfloat16
-            && inj_w.dtype() == Dtype::Bfloat16
-            && next_hc.hc_norm.group_size == Some(2048)
-            && prev_hidden.shape().last() == Some(&8192)
-            && (eps - 1e-6).abs() < 1e-9
-        {
-            let t = prev_hidden.size() as i32 / 8192;
-            let out_specs = [
-                fast::MetalKernelOutput {
-                    shape: prev_hidden.shape().to_vec(),
-                    dtype: Dtype::Bfloat16,
-                },
-                fast::MetalKernelOutput {
-                    shape: prev_hidden.shape().to_vec(),
-                    dtype: Dtype::Bfloat16,
-                },
-            ];
-            let mut res = unsafe {
-                self.kernels.hc_inject_norm.apply(
-                    &[
-                        prev_hidden.clone(),
-                        branch.clone(),
-                        inj_w.clone(),
-                        next_hc.hc_norm.w_plus_one.clone(),
-                    ],
-                    &out_specs,
-                    (256, 4, t),
-                    (256, 1, 1),
-                    Default::default(),
-                )
-            }
-            .map_err(|e| anyhow!("hc_inject_norm: {e}"))?;
-            let new_hidden = res.remove(0);
-            let normed = res.remove(0);
-            let (mixed, next_inj) = self.hyper_connection_from_normed(&normed, next_hc)?;
-            return Ok((new_hidden, mixed, next_inj));
+        let (down, up, inject) = w.quantized()?;
+        if stream.shape()[1] <= MAX_DECODE_ROWS {
+            return self
+                .exact
+                .hc_decode(stream, write, &w.norm_weight, down, up, inject);
         }
-
-        let new_hidden = fused_hc_inject(prev_hidden, branch, inj_w)?;
-        let (mixed, next_inj) = self.hyper_connection(&new_hidden, next_hc)?;
-        Ok((new_hidden, mixed, next_inj))
+        let (written, normed) = self.exact.hc_prefill_norm(stream, write, &w.norm_weight)?;
+        let act = fused_hc_down_silu(&w.down.forward_prompt(&normed)?, &self.inv_hc_bf16)?;
+        let up = w.up.forward_prompt(&act)?;
+        match inject {
+            Some(inject) => {
+                let (mixed, inj_w) = self.exact.hc_tail_inject(&up, &normed, inject)?;
+                Ok((written, mixed, Some(inj_w)))
+            }
+            None => Ok((written, fused_hc_mix(&up, &normed, &self.inv_hc_bf16)?, None)),
+        }
     }
 
     #[inline]
@@ -1941,6 +1968,7 @@ impl Qwen4Model {
         token_ids_host: &[u32],
         ple: &PleWeights,
         cache: &mut Qwen4Cache,
+        prompt: bool,
     ) -> Result<(Array, Array)> {
         let t = token_ids_host.len();
         let hc = self.config.text.hc_count as i32;
@@ -2048,29 +2076,35 @@ impl Qwen4Model {
             gathered.reshape(&[1, t as i32, self.config.text.ple_embed_dim as i32])?
         };
 
-        // 3) Gated PLE projection + dilated short causal conv1d.
+        // 3) Gated PLE projection + dilated short causal conv1d, every step rounded to BF16.
+        let project = |w: &LinearWeight| {
+            if prompt {
+                w.forward_prompt(&embeddings)
+            } else {
+                w.forward(&embeddings)
+            }
+        };
         let keys = ple
             .norm_key
-            .forward(&ple.key_proj.forward(&embeddings)?, eps)?
+            .forward(&project(&ple.key_proj)?, eps)?
             .reshape(&[1, t as i32, hc, h])?;
-        let values = ple.value_proj.forward(&embeddings)?;
+        let values = project(&ple.value_proj)?;
         let queries = ple
             .norm_query
             .forward(hidden_states, eps)?
             .reshape(&[1, t as i32, hc, h])?;
 
-        let inv_sqrt_h = Array::from_f32((h as f32).sqrt().recip());
-        let gate_raw = keys
-            .as_dtype(Dtype::Float32)?
-            .multiply(queries.as_dtype(Dtype::Float32)?)?
+        let dtype = hidden_states.dtype();
+        let sqrt_h = Array::from_f32((h as f32).sqrt()).as_dtype(dtype)?;
+        let floor = Array::from_f32(1e-6).as_dtype(dtype)?;
+        let gate = keys
+            .multiply(queries)?
             .sum_axis(-1, true)?
-            .multiply(inv_sqrt_h)?;
-        let gate_abs = ops::maximum(gate_raw.abs()?, Array::from_f32(1e-6))?.sqrt()?;
-        let gate = ops::sign(&gate_raw)?.multiply(gate_abs)?;
+            .divide(sqrt_h)?;
+        let gate = ops::sign(&gate)?.multiply(ops::maximum(gate.abs()?, floor)?.sqrt()?)?;
         let gated_values = ops::sigmoid(gate)?
-            .multiply(values.as_dtype(Dtype::Float32)?.reshape(&[1, t as i32, 1, h])?)?
-            .reshape(&[1, t as i32, hc * h])?
-            .as_dtype(hidden_states.dtype())?;
+            .multiply(values.reshape(&[1, t as i32, 1, h])?)?
+            .reshape(&[1, t as i32, hc * h])?;
 
         let normed = ple.norm_conv.forward(&gated_values, eps)?;
 
@@ -2107,145 +2141,86 @@ impl Qwen4Model {
         ssm_state: Array,
     ) -> Result<((Array, Array), Array)> {
         let t = x.shape()[1];
-        if t == 1 && x.dtype() == Dtype::Bfloat16 {
-            let all_proj = match w.project_fused_raw(x)? {
-                Some(p) => p,
-                None => {
-                    let (qkv, z, a, b) = w.project_inputs(x)?;
-                    ops::concatenate(&[qkv, z, a, b], -1)?
-                }
-            };
-            let conv_outs = [
-                fast::MetalKernelOutput {
-                    shape: vec![1, 16, 128],
-                    dtype: Dtype::Bfloat16,
-                },
-                fast::MetalKernelOutput {
-                    shape: vec![1, 16, 128],
-                    dtype: Dtype::Bfloat16,
-                },
-                fast::MetalKernelOutput {
-                    shape: vec![1, 32, 128],
-                    dtype: Dtype::Bfloat16,
-                },
-            ];
-            let mut qkv_res = unsafe {
-                self.kernels.delta_conv_qkv.apply(
-                    &[conv_state.clone(), all_proj.clone(), w.conv1d_weight.clone()],
-                    &conv_outs,
-                    (128, 64, 1),
-                    (128, 1, 1),
-                    Default::default(),
-                )
-            }
-            .map_err(|e| anyhow!("delta_conv_qkv: {e}"))?;
-            let q = qkv_res.remove(0);
-            let k = qkv_res.remove(0);
-            let v = qkv_res.remove(0);
-
-            let qkv = all_proj.index((.., .., ..8192));
-            let next_conv = ops::concatenate(&[conv_state.index((.., 1.., ..)), qkv], 1)?;
-
-            let outputs = [
-                fast::MetalKernelOutput {
-                    shape: vec![1, 32, 128],
-                    dtype: Dtype::Bfloat16,
-                },
-                fast::MetalKernelOutput {
-                    shape: ssm_state.shape().to_vec(),
-                    dtype: Dtype::Float32,
-                },
-            ];
-            let mut res = unsafe {
-                self.kernels.delta_decode.apply(
-                    &[
-                        q,
-                        k,
-                        v,
-                        all_proj.clone(),
-                        w.neg_exp_a_log.clone(),
-                        w.dt_bias_f32.clone(),
-                        ssm_state,
-                    ],
-                    &outputs,
-                    (32, 128, 32),
-                    (32, 4, 1),
-                    Default::default(),
-                )
-            }
-            .map_err(|e| anyhow!("delta_decode: {e}"))?;
-            let y = res.remove(0);
-            let next_ssm = res.remove(0);
-
-            let u = self.rms_norm_gated(&y, &all_proj, &w.norm_weight)?;
-            let out = w.out_proj.forward(&u)?;
-            return Ok(((next_conv, next_ssm), out));
+        if t == 1 {
+            let step = self.linear_step(&w.project_rows(x)?, w, &conv_state, &ssm_state)?;
+            let out = w.out_proj.forward(&step.out)?;
+            return Ok(((step.conv_state, step.states), out));
         }
 
-        let (qkv, z_raw, in_a, in_b) = w.project_inputs(x)?;
+        let [qkv, z, a, b] = w.project_prompt(x)?;
+        if t <= MAX_DECODE_ROWS {
+            let proj = ops::concatenate(&[qkv, z, a, b], -1)?;
+            let step = self.linear_step(&proj, w, &conv_state, &ssm_state)?;
+            let out = w.out_proj.forward_prompt(&step.out)?;
+            return Ok(((step.conv_state, step.states.index((-1.., .., .., ..))), out));
+        }
 
-        // Prefill path (t > 1)
-        let conv = ops::concatenate(&[conv_state, qkv], 1)?;
-        let next_conv = conv.index((.., -3.., ..));
+        let [q, k, v, next_conv] =
+            self.exact.gdn_prework(&qkv, &conv_state, &w.conv1d_weight)?;
+        let [g, beta] = self.exact.gdn_gates(&a, &b, &w.a_log, &w.dt_bias)?;
 
-        let conv_out = fused_silu(&ops::conv1d(&conv, &w.conv1d_weight, 1, 0, 1, 8192)?)?;
-        let parts = conv_out.split_at_indices(&[2048, 4096], -1)?;
+        let [y, next_ssm] = if t >= exact::PIPELINED_MIN_ROWS {
+            self.exact.gdn_pipelined([&q, &k, &v], [&g, &beta], &ssm_state)?
+        } else {
+            self.short_chunk_recurrence([&q, &k, &v], [&g, &beta], &ssm_state)?
+        };
 
-        // Fused L2-norm via fast::rms_norm (single Metal kernel each for Q and K!).
-        let q = fast::rms_norm(
-            parts[0].reshape(&[t, 16, 128])?,
-            Some(&self.q_l2_weight_bf16),
-            self.q_l2_eps,
-        )?;
-        let k = fast::rms_norm(
-            parts[1].reshape(&[t, 16, 128])?,
-            Some(&self.k_l2_weight_bf16),
-            self.q_l2_eps,
-        )?;
-        let v = parts[2].reshape(&[t, 32, 128])?;
+        let gated = self.exact.gdn_norm_gate(&y, &z, &w.norm_weight)?;
+        let out = w.out_proj.forward_prompt(&gated)?;
+        Ok(((next_conv, next_ssm), out))
+    }
 
-        let g = fused_decay(&w.neg_exp_a_log, &in_a, &w.dt_bias_f32)?.reshape(&[t, 32])?;
-
-        let beta = ops::sigmoid(in_b)?
-            .as_dtype(Dtype::Float32)?
-            .reshape(&[t, 32])?;
-
+    /// Recurrence of a prompt chunk below [`exact::PIPELINED_MIN_ROWS`]: `(y, next_state)`.
+    fn short_chunk_recurrence(
+        &self,
+        [q, k, v]: [&Array; 3],
+        [g, beta]: [&Array; 2],
+        state: &Array,
+    ) -> Result<[Array; 2]> {
         let outputs = [
             fast::MetalKernelOutput {
                 shape: v.shape().to_vec(),
-                dtype: x.dtype(),
+                dtype: v.dtype(),
             },
             fast::MetalKernelOutput {
-                shape: ssm_state.shape().to_vec(),
+                shape: state.shape().to_vec(),
                 dtype: Dtype::Float32,
             },
         ];
-
         // SAFETY: dimensions match prefill.metal (Hk=16, Hv=32, Dk=Dv=128).
-        let mut res = unsafe {
+        unsafe {
             self.kernels.delta_prefill.apply(
-                &[q, k, v, g, beta, ssm_state],
+                &[q, k, v, g, beta, state],
                 &outputs,
                 (32, 16, 32),
                 (32, 1, 1),
                 Default::default(),
             )
         }
-        .map_err(|e| anyhow!("delta_prefill kernel: {e}"))?;
-
-        let y = res.remove(0);
-        let next_ssm = res.remove(0);
-
-        let z = z_raw.reshape(&[t, 32, 128])?;
-        let u = self.rms_norm_gated(&y, &z, &w.norm_weight)?;
-        let out = w.out_proj.forward(&u)?;
-        Ok(((next_conv, next_ssm), out))
+        .map_err(|e| anyhow!("delta_prefill kernel: {e}"))?
+        .try_into()
+        .map_err(|_| anyhow!("delta_prefill kernel: unexpected output count"))
     }
 
-    /// DeltaNet verification pass for small `T = K + 1` (speculative decoding):
-    /// runs all projections batched across `T`, then executes fused `delta_conv_qkv`
-    /// + fused `delta_verify` + fused `rms_norm_gated` (eliminating 270 launches across 30 layers!).
-    /// Returns `(prev_conv [1, 3, 8192], qkv [1, T, 8192], ssm_snaps [T, 32, 128, 128], out [1, T, 2048])`.
+    #[inline]
+    fn linear_step(
+        &self,
+        proj: &Array,
+        w: &LinearAttnWeights,
+        conv_state: &Array,
+        ssm_state: &Array,
+    ) -> Result<exact::GdnStep> {
+        self.exact.gdn_step(
+            proj,
+            conv_state,
+            ssm_state,
+            [&w.conv1d_weight, &w.a_log, &w.dt_bias, &w.norm_weight],
+        )
+    }
+
+    /// DeltaNet verification pass for `T = K + 1`: each row gets the bits of a one-token
+    /// decode step. Returns `(prev_conv [1, 3, 8192], proj [1, T, 12352],
+    /// ssm_snaps [T, 32, 128, 128], out [1, T, 2048])`.
     #[inline]
     fn linear_attention_verify(
         &self,
@@ -2254,89 +2229,23 @@ impl Qwen4Model {
         conv_state: Array,
         ssm_state: Array,
     ) -> Result<(Array, Array, Array, Array)> {
-        let t = x.shape()[1];
-        let all_proj = match w.project_fused_raw(x)? {
-            Some(p) => p,
-            None => {
-                let (qkv, z, a, b) = w.project_inputs(x)?;
-                ops::concatenate(&[qkv, z, a, b], -1)?
-            }
-        };
-
-        let conv_outs = [
-            fast::MetalKernelOutput {
-                shape: vec![t, 16, 128],
-                dtype: Dtype::Bfloat16,
-            },
-            fast::MetalKernelOutput {
-                shape: vec![t, 16, 128],
-                dtype: Dtype::Bfloat16,
-            },
-            fast::MetalKernelOutput {
-                shape: vec![t, 32, 128],
-                dtype: Dtype::Bfloat16,
-            },
-        ];
-        let mut qkv_res = unsafe {
-            self.kernels.delta_conv_qkv.apply(
-                &[conv_state.clone(), all_proj.clone(), w.conv1d_weight.clone()],
-                &conv_outs,
-                (128, 64, t),
-                (128, 1, 1),
-                Default::default(),
-            )
-        }
-        .map_err(|e| anyhow!("delta_conv_qkv: {e}"))?;
-        let q = qkv_res.remove(0);
-        let k = qkv_res.remove(0);
-        let v = qkv_res.remove(0);
-
-        let outputs = [
-            fast::MetalKernelOutput {
-                shape: vec![t, 32, 128],
-                dtype: x.dtype(),
-            },
-            fast::MetalKernelOutput {
-                shape: vec![t, 32, 128, 128],
-                dtype: Dtype::Float32,
-            },
-        ];
-
-        // SAFETY: dimensions match delta_verify.metal (Hk=16, Hv=32, Dk=Dv=128).
-        let mut res = unsafe {
-            self.kernels.delta_verify.apply(
-                &[
-                    q,
-                    k,
-                    v,
-                    all_proj.clone(),
-                    w.neg_exp_a_log.clone(),
-                    w.dt_bias_f32.clone(),
-                    ssm_state,
-                ],
-                &outputs,
-                (32, 128, 32),
-                (32, 4, 1),
-                Default::default(),
-            )
-        }
-        .map_err(|e| anyhow!("delta_verify kernel: {e}"))?;
-
-        let y = res.remove(0);
-        let ssm_snaps = res.remove(0);
-
-        let u = self.rms_norm_gated(&y, &all_proj, &w.norm_weight)?;
-        let out = w.out_proj.forward(&u)?;
-        Ok((conv_state, all_proj, ssm_snaps, out))
+        let proj = w.project_rows(x)?;
+        let step = self.linear_step(&proj, w, &conv_state, &ssm_state)?;
+        let out = w.out_proj.forward(&step.out)?;
+        Ok((conv_state, proj, step.states, out))
     }
 
     /// 10x Full Attention + QSA Sparse Indexer layers (`Qwen4ExpAttention`).
+    ///
+    /// `prompt` marks a multi-token prompt chunk; otherwise every row gets the bits of a
+    /// one-token step over its own prefix.
     #[inline]
     fn full_attention(
         &self,
         x: &Array,
         w: &FullAttnWeights,
         layer_state: &mut LayerState,
+        prompt: bool,
     ) -> Result<Array> {
         let LayerState::Full {
             keys: cached_k,
@@ -2350,287 +2259,224 @@ impl Qwen4Model {
             anyhow::bail!("expected Full cache state");
         };
 
+        let text = &self.config.text;
         let t = x.shape()[1];
-        let n_heads = self.config.text.num_attention_heads as i32;
-        let n_kv = self.config.text.num_key_value_heads as i32;
-        let head_dim = self.config.text.head_dim as i32;
-        let rope_dims = self.config.rope_dims();
-        let rope_theta = self.config.text.rope_theta;
-        let eps = self.config.text.rms_norm_eps;
-        let cur_offset = *offset;
+        let prompt = prompt && t > 1;
+        let n_heads = text.num_attention_heads as i32;
+        let n_kv = text.num_key_value_heads as i32;
+        let head_dim = text.head_dim as i32;
+        let eps = text.rms_norm_eps;
+        let past = *offset;
+        let key_len = past + t;
 
-        let (q_proj_out, k_proj_out, v_proj_out, idx_qk_out) = w.project_inputs(x)?;
+        let (q_proj_out, k_proj_out, v_proj_out, idx_qk_out) = w.project_inputs(x, prompt)?;
         let qg = q_proj_out
-            .reshape(&[1, t, n_heads, head_dim * 2])?
+            .reshape(&[t, n_heads, head_dim * 2])?
             .split_equal(2, -1)?;
-
-        let q = fast::rope(
-            w.q_norm.forward(&qg[0], eps)?.transpose_axes(&[0, 2, 1, 3])?,
-            rope_dims,
-            false,
-            rope_theta,
-            1.0,
-            cur_offset,
-            None,
-        )?;
-
-        let k_raw = k_proj_out.reshape(&[1, t, n_kv, head_dim])?;
-        let k_new = fast::rope(
-            w.k_norm.forward(&k_raw, eps)?.transpose_axes(&[0, 2, 1, 3])?,
-            rope_dims,
-            false,
-            rope_theta,
-            1.0,
-            cur_offset,
-            None,
-        )?;
-
+        let q = self
+            .exact
+            .rope(&w.q_norm.forward(&qg[0], eps)?, past, 1, &self.inv_freq)?;
+        let k_raw = k_proj_out.reshape(&[t, n_kv, head_dim])?;
+        let k_new = self
+            .exact
+            .rope(&w.k_norm.forward(&k_raw, eps)?, past, 1, &self.inv_freq)?;
         let v_new = v_proj_out
             .reshape(&[1, t, n_kv, head_dim])?
             .transpose_axes(&[0, 2, 1, 3])?;
 
-        let new_off = cur_offset + t;
-        ensure_seq(
-            cached_k,
-            new_off,
-            cur_offset,
-            2,
-            |cap| vec![1, n_kv, cap, head_dim],
-            k_new.dtype(),
-        )?;
-        ensure_seq(
-            cached_v,
-            new_off,
-            cur_offset,
-            2,
-            |cap| vec![1, n_kv, cap, head_dim],
-            v_new.dtype(),
-        )?;
-        cached_k
-            .as_mut()
-            .unwrap()
-            .try_index_mut((.., .., cur_offset..new_off, ..), &k_new)?;
-        cached_v
-            .as_mut()
-            .unwrap()
-            .try_index_mut((.., .., cur_offset..new_off, ..), &v_new)?;
-        let k_all = cached_k.as_ref().unwrap().index((.., .., ..new_off, ..));
-        let v_all = cached_v.as_ref().unwrap().index((.., .., ..new_off, ..));
-        let key_len = new_off;
+        for (cache, fresh) in [(&mut *cached_k, &k_new), (&mut *cached_v, &v_new)] {
+            ensure_seq(
+                cache,
+                key_len,
+                past,
+                2,
+                |cap| vec![1, n_kv, cap, head_dim],
+                fresh.dtype(),
+            )?;
+            cache
+                .as_mut()
+                .unwrap()
+                .try_index_mut((.., .., past..key_len, ..), fresh)?;
+        }
+        let k_all = cached_k.as_ref().unwrap().index((.., .., ..key_len, ..));
+        let v_all = cached_v.as_ref().unwrap().index((.., .., ..key_len, ..));
 
-        let idx_nh = self.config.text.indexer_n_heads as i32;
-        let idx_kvh = self.config.text.indexer_kv_heads as i32;
-        let idx_hd = self.config.text.indexer_head_dim as i32;
-        let ratio = self.config.text.indexer_compress_ratio as i32;
-        let block_topk =
-            (self.config.text.indexer_budget / self.config.text.indexer_compress_ratio) as i32;
+        let idx_nh = text.indexer_n_heads as i32;
+        let idx_hd = text.indexer_head_dim as i32;
+        let ratio = text.indexer_compress_ratio as i32;
+        let block_topk = (text.indexer_budget / text.indexer_compress_ratio) as i32;
 
-        let idx_qk = idx_qk_out.reshape(&[1, t, idx_nh + idx_kvh, idx_hd])?;
-        let idx_q_raw = idx_qk.index((.., .., ..idx_nh, ..));
-        let idx_k_raw = idx_qk.index((.., .., idx_nh.., ..)).reshape(&[1, t, idx_hd])?;
+        let idx_qk = idx_qk_out.reshape(&[t, -1, idx_hd])?;
+        let idx_k_raw = idx_qk.index((.., idx_nh.., ..)).reshape(&[1, t, idx_hd])?;
         ensure_seq(
             cached_idx_k,
-            new_off,
-            cur_offset,
+            key_len,
+            past,
             1,
             |cap| vec![1, cap, idx_hd],
             idx_k_raw.dtype(),
         )?;
-        cached_idx_k
-            .as_mut()
-            .unwrap()
-            .try_index_mut((.., cur_offset..new_off, ..), &idx_k_raw)?;
-        let all_idx_k = cached_idx_k.as_ref().unwrap().index((.., ..new_off, ..));
+        let index_keys = cached_idx_k.as_mut().unwrap();
+        index_keys.try_index_mut((.., past..key_len, ..), &idx_k_raw)?;
 
-        let max_blocks = key_len / ratio;
+        let blocks = key_len / ratio;
         let scale = (head_dim as f32).sqrt().recip();
-
-        let attn_out = if max_blocks <= block_topk {
-            let mask = if t > 1 {
-                Some(fast::ScaledDotProductAttentionMask::Causal)
-            } else {
-                None
-            };
-            fast::scaled_dot_product_attention(q, &k_all, &v_all, scale, mask, None)?
+        let attn_out = if blocks <= block_topk {
+            self.dense_attention(&q, &k_all, &v_all, scale, past, prompt)?
         } else {
-            let idx_q = fast::rope(
-                w.index_q_norm
-                    .forward(&idx_q_raw, eps)?
-                    .transpose_axes(&[0, 2, 1, 3])?,
-                rope_dims,
-                false,
-                rope_theta,
-                1.0,
-                cur_offset,
-                None,
+            let idx_q = self.exact.rope(
+                &w.index_q_norm.forward(&idx_qk.index((.., ..idx_nh, ..)), eps)?,
+                past,
+                1,
+                &self.inv_freq,
             )?;
-
-            if max_blocks > *cached_blocks {
-                let start_b = *cached_blocks;
-                let count = max_blocks - start_b;
-                let start_tok = start_b * ratio;
-                let end_tok = max_blocks * ratio;
-                let pooled = all_idx_k
-                    .index((.., start_tok..end_tok, ..))
-                    .reshape(&[1, count, ratio, idx_hd])?
+            if blocks > *cached_blocks {
+                let first = *cached_blocks;
+                let count = blocks - first;
+                let pooled = index_keys
+                    .index((.., first * ratio..blocks * ratio, ..))
+                    .reshape(&[count, 1, ratio, idx_hd])?
                     .as_dtype(Dtype::Float32)?
                     .mean_axis(2, false)?
-                    .as_dtype(all_idx_k.dtype())?;
-                let pooled_norm = w
-                    .index_k_norm
-                    .forward(&pooled, eps)?
-                    .reshape(&[1, 1, count, idx_hd])?;
-                let rot = fast::rope(
-                    pooled_norm,
-                    rope_dims,
-                    false,
-                    rope_theta,
-                    1.0 / (ratio as f32),
-                    start_b,
-                    None,
+                    .as_dtype(idx_k_raw.dtype())?;
+                // A block sits at the position of its first token.
+                let rot = self.exact.rope(
+                    &w.index_k_norm.forward(&pooled, eps)?,
+                    first * ratio,
+                    ratio,
+                    &self.inv_freq,
                 )?;
                 ensure_seq(
                     pooled_rot,
-                    max_blocks,
-                    start_b,
+                    blocks,
+                    first,
                     2,
                     |cap| vec![1, 1, cap, idx_hd],
                     rot.dtype(),
                 )?;
-                pooled_rot.as_mut().unwrap().try_index_mut(
-                    (.., .., start_b..max_blocks, ..),
-                    &rot,
-                )?;
-                *cached_blocks = max_blocks;
+                pooled_rot
+                    .as_mut()
+                    .unwrap()
+                    .try_index_mut((.., .., first..blocks, ..), &rot)?;
+                *cached_blocks = blocks;
             }
-            let pooled_view = pooled_rot
+            let pooled = pooled_rot
                 .as_ref()
                 .unwrap()
-                .index((.., .., ..max_blocks, ..));
-
-            let scores = ops::matmul(
-                idx_q.as_dtype(Dtype::Float32)?,
-                pooled_view
-                    .as_dtype(Dtype::Float32)?
-                    .transpose_axes(&[0, 1, 3, 2])?,
-            )?;
-            let scores = ops::maximum(scores, Array::from_f32(0.0))?
-                .sum_axis(1, false)?
-                .multiply(Array::from_f32((idx_hd as f32).sqrt().recip()))?;
-
-            let block_ids =
-                ops::arange::<_, i32>(0, max_blocks, 1)?.reshape(&[1, 1, max_blocks])?;
-            let q_ends = ops::arange::<_, i32>(cur_offset + 1, cur_offset + t + 1, 1)?
-                .reshape(&[1, t, 1])?;
-            let complete_counts = q_ends.floor_divide(Array::from_int(ratio))?;
-            let valid_blocks = block_ids.lt(&complete_counts)?;
-            let masked_scores =
-                ops::select(valid_blocks, scores, Array::from_f32(f32::NEG_INFINITY))?;
-            let topk_blocks = ops::argpartition_axis(&masked_scores, -block_topk, -1)?
-                .index((.., .., -block_topk..))
-                .as_dtype(Dtype::Int32)?;
-            let topk_blocks = ops::select(
-                topk_blocks.lt(&complete_counts)?,
-                topk_blocks,
-                Array::from_int(-1),
-            )?;
-
-            let offsets_in_block =
-                ops::arange::<_, i32>(0, ratio, 1)?.reshape(&[1, 1, 1, ratio])?;
-            let sel_tok = topk_blocks
-                .reshape(&[1, t, block_topk, 1])?
-                .multiply(Array::from_int(ratio))?
-                .add(offsets_in_block)?
-                .reshape(&[1, t, block_topk * ratio])?;
-            let valid_tok = sel_tok
-                .ge(Array::from_int(0))?
-                .logical_and(sel_tok.lt(Array::from_int(key_len))?)?;
-            // Gather the selected blocks plus the incomplete tail, then run SDPA
-            // on that short list. A boolean mask over the full cache makes the
-            // Metal kernel scan every key past 2048.
-            let tail_starts = complete_counts.multiply(Array::from_int(ratio))?;
-            let tail_off = ops::arange::<_, i32>(0, ratio, 1)?.reshape(&[1, 1, ratio])?;
-            let tail_idx = tail_starts.add(&tail_off)?;
-            let tail_len = q_ends.subtract(&tail_starts)?;
-            let tail_ok = tail_off.lt(&tail_len)?;
-            let idx = ops::concatenate(&[sel_tok, tail_idx], -1)?;
-            let keep = ops::concatenate(&[valid_tok, tail_ok], -1)?;
-            let safe = ops::select(&keep, &idx, Array::from_int(0))?;
-            let sel_count = safe.shape()[2];
-            let gather = safe.reshape(&[1, 1, t * sel_count, 1])?;
-            let k_g = k_all
-                .take_axis(&gather, 2)?
-                .reshape(&[t, n_kv, sel_count, head_dim])?;
-            let v_g = v_all
-                .take_axis(&gather, 2)?
-                .reshape(&[t, n_kv, sel_count, head_dim])?;
-            let q_b = q
-                .transpose_axes(&[0, 2, 1, 3])?
-                .reshape(&[t, n_heads, 1, head_dim])?;
-            let mask_b = keep.reshape(&[t, 1, 1, sel_count])?;
-            fast::scaled_dot_product_attention(
-                q_b,
-                &k_g,
-                &v_g,
-                scale,
-                Some(fast::ScaledDotProductAttentionMask::Array(&mask_b)),
-                None,
-            )?
-            .reshape(&[1, t, n_heads, head_dim])?
-            .transpose_axes(&[0, 2, 1, 3])?
+                .index((0, .., ..blocks, ..))
+                .as_dtype(Dtype::Float32)?;
+            let sparse = SparseSelection {
+                index_queries: &idx_q,
+                pooled: &pooled,
+                ratio,
+                block_topk,
+            };
+            if prompt && t < exact::QSA_GATHERED_MIN_ROWS {
+                sparse.masked_rows(&q, &k_all, &v_all, scale)?
+            } else if prompt {
+                // Rows that see at most the block budget select every visible block.
+                let mut dense_rows = ((block_topk + 1) * ratio - 1 - past).clamp(0, t);
+                // The reference never sends a single row to the sparse path.
+                if t - dense_rows == 1 {
+                    dense_rows -= 1;
+                }
+                let mut parts = Vec::with_capacity(2);
+                if dense_rows > 0 {
+                    let visible = past + dense_rows;
+                    parts.push(self.dense_attention(
+                        &q.index((.., .., ..dense_rows, ..)),
+                        &k_all.index((.., .., ..visible, ..)),
+                        &v_all.index((.., .., ..visible, ..)),
+                        scale,
+                        past,
+                        true,
+                    )?);
+                }
+                if dense_rows < t {
+                    parts.push(sparse.prompt_rows(&self.exact, &q, &k_all, &v_all, dense_rows)?);
+                }
+                ops::concatenate(&parts, 2)?
+            } else {
+                let mut rows = Vec::with_capacity(t as usize);
+                for row in 0..t {
+                    rows.push(sparse.decode_row(&self.exact, &q, &k_all, &v_all, scale, row)?);
+                }
+                ops::concatenate(&rows, 2)?
+            }
         };
 
-        *offset = new_off;
-        let _ = all_idx_k;
+        *offset = key_len;
 
+        let width = n_heads * head_dim;
         let out_flat = attn_out
             .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[1, t, n_heads * head_dim])?;
-        let gate_flat = qg[1].reshape(&[1, t, n_heads * head_dim])?;
-        let gated = fused_sigmoid_mul(&out_flat, &gate_flat)?;
-        w.o_proj.forward(&gated)
+            .reshape(&[1, t, width])?;
+        let gate = ops::sigmoid(qg[1].reshape(&[1, t, width])?)?;
+        let gated = out_flat.multiply(&gate)?;
+        if prompt {
+            w.o_proj.forward_prompt(&gated)
+        } else {
+            w.o_proj.forward(&gated)
+        }
+    }
+
+    /// Causal attention of `q` `[1, H, T, D]` over every cached key.
+    fn dense_attention(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        past: i32,
+        prompt: bool,
+    ) -> Result<Array> {
+        let t = q.shape()[2];
+        if t == 1 {
+            return Ok(fast::scaled_dot_product_attention(q, k, v, scale, None, None)?);
+        }
+        if prompt || sdpa_rows_share_a_plan(past + 1, past + t) {
+            return Ok(fast::scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                scale,
+                Some(fast::ScaledDotProductAttentionMask::Causal),
+                None,
+            )?);
+        }
+        let rows = (0..t)
+            .map(|row| {
+                let visible = past + row + 1;
+                fast::scaled_dot_product_attention(
+                    q.index((.., .., row..row + 1, ..)),
+                    k.index((.., .., ..visible, ..)),
+                    v.index((.., .., ..visible, ..)),
+                    scale,
+                    None,
+                    None,
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ops::concatenate(&rows, 2)?)
     }
 
     /// 40x 256-expert Top-8 MoE + Shared Expert (`Qwen4ExpSparseMoeBlock`).
     #[inline]
-    fn moe_block(&self, x: &Array, w: &MoeWeights) -> Result<Array> {
+    ///
+    /// `prompt` marks a multi-token prompt chunk, whose router and shared expert run as one
+    /// matrix product; otherwise every row gets the bits of a one-token step.
+    fn moe_block(&self, x: &Array, w: &MoeWeights, prompt: bool) -> Result<Array> {
         let h = self.config.text.hidden_size as i32;
         let topk = self.config.text.num_experts_per_tok as i32;
         let t = x.shape()[1];
+        let prompt = prompt && t > 1;
 
-        let router_logits = w.gate.forward(x)?;
-
-        let fast_router = (1..=4).contains(&t)
-            && topk == 8
-            && h == 2048
-            && x.dtype() == Dtype::Bfloat16
-            && router_logits.shape().last() == Some(&256)
-            && std::env::var("VELOX_DISABLE_MOE_ROUTER").as_deref() != Ok("1");
-
-        let (indices, scores) = if fast_router {
-            let outs = [
-                fast::MetalKernelOutput {
-                    shape: vec![1, t, 8],
-                    dtype: Dtype::Int32,
-                },
-                fast::MetalKernelOutput {
-                    shape: vec![1, t, 8],
-                    dtype: Dtype::Bfloat16,
-                },
-            ];
-            let mut routed = unsafe {
-                self.kernels.moe_router_topk.apply(
-                    &[router_logits],
-                    &outs,
-                    (256, t, 1),
-                    (256, 1, 1),
-                    Default::default(),
-                )
-            }
-            .map_err(|e| anyhow!("moe_router_topk: {e}"))?;
-            let indices = routed.remove(0);
-            let scores = routed.remove(0);
-            (indices, scores)
+        let router_logits = match &w.gate_rows {
+            Some(weight) if !prompt => self.exact.router_gemv(x, weight)?,
+            _ => w.gate.forward(x)?,
+        };
+        let (indices, scores) = if t <= MAX_ROUTER_ROWS {
+            self.exact.router_topk(&router_logits, topk)?
         } else {
             let probs = ops::softmax_axis(router_logits, -1, true)?;
             let indices = ops::argpartition_axis(&probs, -topk, -1)?.index((.., .., -topk..));
@@ -2639,101 +2485,68 @@ impl Qwen4Model {
             (indices, scores)
         };
 
-        let routed_out = {
-            let sort_min = std::env::var("VELOX_MOE_SORT_MIN")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(64);
-            let (expanded, routes, restore) = if indices.size() >= sort_min {
-                let flat = indices.reshape(&[-1])?;
-                let order = ops::argsort_axis(&flat, 0)?;
-                (
-                    x.reshape(&[-1, 1, h])?.take_axis(
-                        order.floor_divide(Array::from_slice(&[topk as u32], &[]))?,
-                        0,
-                    )?,
-                    flat.take_axis(&order, 0)?,
-                    Some(ops::argsort_axis(order, 0)?),
-                )
-            } else {
-                (x.reshape(&[1, -1, 1, 1, h])?, indices.clone(), None)
-            };
-
-            let selected = match &w.switch_gate_up {
-                SwitchGateUp::Fused(gu) => fused_swiglu_split(&gu.forward(&expanded, &routes)?)?,
-                SwitchGateUp::Separate(sg, su) => {
-                    let gate_out = sg.forward(&expanded, &routes)?;
-                    let up_out = su.forward(&expanded, &routes)?;
-                    fused_swiglu(&gate_out, &up_out)?
-                }
-            };
-            let projected = w.switch_down.forward(&selected, &routes)?;
-
-            if let Some(order) = restore {
-                let output = fast::MetalKernelOutput {
-                    shape: x.shape().to_vec(),
-                    dtype: x.dtype(),
-                };
-                // SAFETY: each lane reduces 8 routed expert outputs per token channel (H=2048).
-                unsafe {
-                    self.kernels.routed_sum.apply(
-                        &[projected, order, scores],
-                        &[output],
-                        (h, x.shape()[1], 1),
-                        (128, 1, 1),
-                        Default::default(),
-                    )
-                }
-                .map_err(|e| anyhow!("routed_sum: {e}"))?
-                .remove(0)
-            } else if fast_router {
-                let sh_act = match &w.shared_gate_up {
-                    SharedGateUp::Fused(gu) => fused_swiglu_split(&gu.forward(x)?)?,
-                    SharedGateUp::Separate(sg, su) => {
-                        let sh_gate = sg.forward(x)?;
-                        let sh_up = su.forward(x)?;
-                        fused_swiglu(&sh_gate, &sh_up)?
-                    }
-                };
-                let sh_down = w.shared_down.forward(&sh_act)?;
-                let sh_gate_logits = w.shared_expert_gate.forward(x)?;
-                let out_spec = [fast::MetalKernelOutput {
-                    shape: vec![1, t, 2048],
-                    dtype: Dtype::Bfloat16,
-                }];
-                return Ok(unsafe {
-                    self.kernels.moe_combine.apply(
-                        &[projected.reshape(&[t, 8, 2048])?, scores, sh_down, sh_gate_logits],
-                        &out_spec,
-                        (2048, t, 1),
-                        (256, 1, 1),
-                        Default::default(),
-                    )
-                }
-                .map_err(|e| anyhow!("moe_combine: {e}"))?
-                .remove(0));
-            } else if topk == 8 && h == 2048 {
-                fused_moe_weighted_sum(&projected, &scores)?
-            } else {
-                projected
-                    .reshape(&[1, -1, topk, h])?
-                    .multiply(scores.reshape(&[1, -1, topk, 1])?)?
-                    .sum_axis(-2, false)?
+        // Sorted routes read each expert's weights once; the order never changes a value.
+        let (expanded, routes, restore) = if indices.size() >= MOE_SORT_MIN_ROUTES {
+            let flat = indices.reshape(&[-1])?;
+            let order = ops::argsort_axis(&flat, 0)?;
+            (
+                x.reshape(&[-1, 1, h])?.take_axis(
+                    order.floor_divide(Array::from_slice(&[topk as u32], &[]))?,
+                    0,
+                )?,
+                flat.take_axis(&order, 0)?,
+                Some(ops::argsort_axis(order, 0)?),
+            )
+        } else {
+            (x.reshape(&[1, -1, 1, 1, h])?, indices.clone(), None)
+        };
+        let selected = match &w.switch_gate_up {
+            SwitchGateUp::Fused(gu) => fused_swiglu_split(&gu.forward(&expanded, &routes)?)?,
+            SwitchGateUp::Separate(sg, su) => {
+                let gate_out = sg.forward(&expanded, &routes)?;
+                let up_out = su.forward(&expanded, &routes)?;
+                fused_swiglu(&gate_out, &up_out)?
             }
         };
+        let projected = w.switch_down.forward(&selected, &routes)?;
 
-        let sh_act = match &w.shared_gate_up {
+        let shared_act = match &w.shared_gate_up {
+            _ if prompt => {
+                let [gate, up] = &w.shared_prompt;
+                fused_swiglu(&gate.forward_prompt(x)?, &up.forward_prompt(x)?)?
+            }
             SharedGateUp::Fused(gu) => fused_swiglu_split(&gu.forward(x)?)?,
-            SharedGateUp::Separate(sg, su) => {
-                let sh_gate = sg.forward(x)?;
-                let sh_up = su.forward(x)?;
-                fused_swiglu(&sh_gate, &sh_up)?
-            }
+            SharedGateUp::Separate(sg, su) => fused_swiglu(&sg.forward(x)?, &su.forward(x)?)?,
         };
-        let sh_down = w.shared_down.forward(&sh_act)?;
-        let sh_gate_logits = w.shared_expert_gate.forward(x)?;
+        let shared = if prompt {
+            w.shared_down.forward_prompt(&shared_act)?
+        } else {
+            w.shared_down.forward(&shared_act)?
+        };
+        let shared_gate = w.shared_expert_gate.forward(x)?;
 
-        fused_moe_add_shared(&routed_out, &sh_down, &sh_gate_logits)
+        if let Some(order) = restore
+            .as_ref()
+            .filter(|_| prompt && t >= exact::SORTED_SUM_MIN_ROWS)
+        {
+            return self.exact.moe_combine_sorted(
+                &projected,
+                &order.as_dtype(Dtype::Uint32)?,
+                &scores,
+                &shared,
+                &shared_gate,
+            );
+        }
+        let projected = match restore {
+            Some(order) => projected.reshape(&[-1, h])?.take_axis(order, 0)?,
+            None => projected,
+        };
+        self.exact.moe_combine(
+            &projected.reshape(&[t, topk, h])?,
+            &scores,
+            &shared,
+            &shared_gate,
+        )
     }
 
     /// Run one forward step (prefill chunk or single decode token).
@@ -2761,17 +2574,21 @@ impl Qwen4Model {
                 if let Some((br, iw)) = pending.take() {
                     hidden = Self::inject_residual(&hidden, &br, &iw, hc, h)?;
                 }
-                let (ple_out, _) = self.ple_layer(&hidden, token_ids, ple, cache)?;
+                let (ple_out, _) = self.ple_layer(&hidden, token_ids, ple, cache, token_ids.len() > 1)?;
                 hidden = hidden.add(ple_out)?;
             }
 
             let (mixed, inj_w) = match pending.take() {
                 Some((br, iw)) => {
-                    let (nh, m, niw) = self.inject_and_hc(&hidden, &br, &iw, &layer.attn_hc)?;
+                    let (nh, m, niw) =
+                        self.hyper_connection(&hidden, Some((&br, &iw)), &layer.attn_hc)?;
                     hidden = nh;
                     (m, niw)
                 }
-                None => self.hyper_connection(&hidden, &layer.attn_hc)?,
+                None => {
+                    let (_, m, niw) = self.hyper_connection(&hidden, None, &layer.attn_hc)?;
+                    (m, niw)
+                }
             };
             let attn_branch = match (&layer.attn, &mut cache.layers[i]) {
                 (
@@ -2789,15 +2606,18 @@ impl Qwen4Model {
                     out
                 }
                 (AttnWeights::Full(fw), state @ LayerState::Full { .. }) => {
-                    self.full_attention(&mixed, fw, state)?
+                    self.full_attention(&mixed, fw, state, true)?
                 }
                 _ => anyhow::bail!("layer {i} weight/cache mismatch"),
             };
 
-            let (nh, mixed_mlp, inj_mlp) =
-                self.inject_and_hc(&hidden, &attn_branch, inj_w.as_ref().unwrap(), &layer.mlp_hc)?;
+            let (nh, mixed_mlp, inj_mlp) = self.hyper_connection(
+                &hidden,
+                Some((&attn_branch, inj_w.as_ref().unwrap())),
+                &layer.mlp_hc,
+            )?;
             hidden = nh;
-            let mlp_branch = self.moe_block(&mixed_mlp, &layer.mlp)?;
+            let mlp_branch = self.moe_block(&mixed_mlp, &layer.mlp, true)?;
             pending = Some((mlp_branch, inj_mlp.unwrap()));
         }
 
@@ -2807,11 +2627,15 @@ impl Qwen4Model {
 
         let (final_hidden, _) = match pending.take() {
             Some((br, iw)) => {
-                let (nh, fh, _) = self.inject_and_hc(&hidden, &br, &iw, &self.final_mixer)?;
+                let (nh, fh, _) =
+                    self.hyper_connection(&hidden, Some((&br, &iw)), &self.final_mixer)?;
                 hidden = nh;
                 (fh, None)
             }
-            None => self.hyper_connection(&hidden, &self.final_mixer)?,
+            None => {
+                let (_, fh, inj) = self.hyper_connection(&hidden, None, &self.final_mixer)?;
+                (fh, inj)
+            }
         };
         let _ = hidden;
         let last_token = final_hidden.index((.., -1.., ..));
@@ -2844,17 +2668,21 @@ impl Qwen4Model {
                 if let Some((br, iw)) = pending.take() {
                     hidden = Self::inject_residual(&hidden, &br, &iw, hc, h)?;
                 }
-                let (ple_out, _) = self.ple_layer(&hidden, token_ids, ple, cache)?;
+                let (ple_out, _) = self.ple_layer(&hidden, token_ids, ple, cache, token_ids.len() > 1)?;
                 hidden = hidden.add(ple_out)?;
             }
 
             let (mixed, inj_w) = match pending.take() {
                 Some((br, iw)) => {
-                    let (nh, m, niw) = self.inject_and_hc(&hidden, &br, &iw, &layer.attn_hc)?;
+                    let (nh, m, niw) =
+                        self.hyper_connection(&hidden, Some((&br, &iw)), &layer.attn_hc)?;
                     hidden = nh;
                     (m, niw)
                 }
-                None => self.hyper_connection(&hidden, &layer.attn_hc)?,
+                None => {
+                    let (_, m, niw) = self.hyper_connection(&hidden, None, &layer.attn_hc)?;
+                    (m, niw)
+                }
             };
             let attn_branch = match (&layer.attn, &mut cache.layers[i]) {
                 (
@@ -2872,15 +2700,18 @@ impl Qwen4Model {
                     out
                 }
                 (AttnWeights::Full(fw), state @ LayerState::Full { .. }) => {
-                    self.full_attention(&mixed, fw, state)?
+                    self.full_attention(&mixed, fw, state, true)?
                 }
                 _ => anyhow::bail!("layer {i} weight/cache mismatch"),
             };
 
-            let (nh, mixed_mlp, inj_mlp) =
-                self.inject_and_hc(&hidden, &attn_branch, inj_w.as_ref().unwrap(), &layer.mlp_hc)?;
+            let (nh, mixed_mlp, inj_mlp) = self.hyper_connection(
+                &hidden,
+                Some((&attn_branch, inj_w.as_ref().unwrap())),
+                &layer.mlp_hc,
+            )?;
             hidden = nh;
-            let mlp_branch = self.moe_block(&mixed_mlp, &layer.mlp)?;
+            let mlp_branch = self.moe_block(&mixed_mlp, &layer.mlp, true)?;
             pending = Some((mlp_branch, inj_mlp.unwrap()));
         }
 
@@ -2893,11 +2724,15 @@ impl Qwen4Model {
 
         let (final_hidden, _) = match pending.take() {
             Some((br, iw)) => {
-                let (nh, fh, _) = self.inject_and_hc(&hidden, &br, &iw, &self.final_mixer)?;
+                let (nh, fh, _) =
+                    self.hyper_connection(&hidden, Some((&br, &iw)), &self.final_mixer)?;
                 hidden = nh;
                 (fh, None)
             }
-            None => self.hyper_connection(&hidden, &self.final_mixer)?,
+            None => {
+                let (_, fh, inj) = self.hyper_connection(&hidden, None, &self.final_mixer)?;
+                (fh, inj)
+            }
         };
         let last_token = final_hidden.index((.., -1.., ..));
         let logits = self.lm_head.forward(&last_token)?;
@@ -2943,18 +2778,22 @@ impl Qwen4Model {
                 ple_prev_history = cache.ple_token_history.clone();
                 ple_keep_n = ple.short_conv_state_len as i32;
                 ple_ctx_len = ple.ngram_size.saturating_sub(1);
-                let (ple_out, conv_in) = self.ple_layer(&hidden, token_ids, ple, cache)?;
+                let (ple_out, conv_in) = self.ple_layer(&hidden, token_ids, ple, cache, false)?;
                 ple_conv_in = Some(conv_in);
                 hidden = hidden.add(ple_out)?;
             }
 
             let (mixed, inj_w) = match pending.take() {
                 Some((br, iw)) => {
-                    let (nh, m, niw) = self.inject_and_hc(&hidden, &br, &iw, &layer.attn_hc)?;
+                    let (nh, m, niw) =
+                        self.hyper_connection(&hidden, Some((&br, &iw)), &layer.attn_hc)?;
                     hidden = nh;
                     (m, niw)
                 }
-                None => self.hyper_connection(&hidden, &layer.attn_hc)?,
+                None => {
+                    let (_, m, niw) = self.hyper_connection(&hidden, None, &layer.attn_hc)?;
+                    (m, niw)
+                }
             };
             let attn_branch = match (&layer.attn, &mut cache.layers[i]) {
                 (
@@ -2976,25 +2815,35 @@ impl Qwen4Model {
                     if let LayerState::Full { offset, .. } = state {
                         full_prev_offsets.push((i, *offset));
                     }
-                    self.full_attention(&mixed, fw, state)?
+                    self.full_attention(&mixed, fw, state, false)?
                 }
                 _ => anyhow::bail!("layer {i} weight/cache mismatch"),
             };
 
-            let (nh, mixed_mlp, inj_mlp) =
-                self.inject_and_hc(&hidden, &attn_branch, inj_w.as_ref().unwrap(), &layer.mlp_hc)?;
+            let (nh, mixed_mlp, inj_mlp) = self.hyper_connection(
+                &hidden,
+                Some((&attn_branch, inj_w.as_ref().unwrap())),
+                &layer.mlp_hc,
+            )?;
             hidden = nh;
-            let mlp_branch = self.moe_block(&mixed_mlp, &layer.mlp)?;
+            let mlp_branch = self.moe_block(&mixed_mlp, &layer.mlp, false)?;
+            if (i + 1).is_multiple_of(VERIFY_DISPATCH_LAYERS) {
+                async_eval([&mlp_branch])?;
+            }
             pending = Some((mlp_branch, inj_mlp.unwrap()));
         }
 
         let (final_hidden, _) = match pending.take() {
             Some((br, iw)) => {
-                let (nh, fh, _) = self.inject_and_hc(&hidden, &br, &iw, &self.final_mixer)?;
+                let (nh, fh, _) =
+                    self.hyper_connection(&hidden, Some((&br, &iw)), &self.final_mixer)?;
                 hidden = nh;
                 (fh, None)
             }
-            None => self.hyper_connection(&hidden, &self.final_mixer)?,
+            None => {
+                let (_, fh, inj) = self.hyper_connection(&hidden, None, &self.final_mixer)?;
+                (fh, inj)
+            }
         };
         let logits = self
             .lm_head
@@ -3047,14 +2896,14 @@ impl Qwen4Model {
             .add(proj_h)?
             .reshape(&[1, t, hc * h])?;
 
-        let (mixed, inj_w) = self.hyper_connection(&fused, &mtp.layer.attn_hc)?;
+        let (_, mixed, inj_w) = self.hyper_connection(&fused, None, &mtp.layer.attn_hc)?;
         let attn_branch = match &mtp.layer.attn {
-            AttnWeights::Full(fw) => self.full_attention(&mixed, fw, mtp_state)?,
+            AttnWeights::Full(fw) => self.full_attention(&mixed, fw, mtp_state, false)?,
             _ => anyhow::bail!("MTP layer expects full attention"),
         };
         let (hidden, mixed_mlp, inj_mlp) =
-            self.inject_and_hc(&fused, &attn_branch, inj_w.as_ref().unwrap(), &mtp.layer.mlp_hc)?;
-        let mlp_branch = self.moe_block(&mixed_mlp, &mtp.layer.mlp)?;
+            self.hyper_connection(&fused, Some((&attn_branch, inj_w.as_ref().unwrap())), &mtp.layer.mlp_hc)?;
+        let mlp_branch = self.moe_block(&mixed_mlp, &mtp.layer.mlp, false)?;
 
         if !compute_logits {
             let out_hidden =
@@ -3063,7 +2912,7 @@ impl Qwen4Model {
         }
 
         let (out_hidden, final_hidden, _) =
-            self.inject_and_hc(&hidden, &mlp_branch, inj_mlp.as_ref().unwrap(), &mtp.final_mixer)?;
+            self.hyper_connection(&hidden, Some((&mlp_branch, inj_mlp.as_ref().unwrap())), &mtp.final_mixer)?;
         let last_token = final_hidden.index((.., -1.., ..));
         let logits = self.lm_head.forward(&last_token)?;
         Ok((
@@ -3139,12 +2988,12 @@ impl Qwen4Model {
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
                 let mut cur = x_hc.clone();
-                let (mut br, iw) = self.hyper_connection(&cur, &self.layers[0].attn_hc)?;
+                let (_, mut br, iw) = self.hyper_connection(&cur, None, &self.layers[0].attn_hc)?;
                 let mut prev_iw = iw.unwrap();
                 for l in &self.layers {
-                    let (nh, m1, i1) = self.inject_and_hc(&cur, &br, &prev_iw, &l.mlp_hc)?;
+                    let (nh, m1, i1) = self.hyper_connection(&cur, Some((&br, &prev_iw)), &l.mlp_hc)?;
                     cur = nh;
-                    let (nh2, m2, i2) = self.inject_and_hc(&cur, &m1, i1.as_ref().unwrap(), &l.attn_hc)?;
+                    let (nh2, m2, i2) = self.hyper_connection(&cur, Some((&m1, i1.as_ref().unwrap())), &l.attn_hc)?;
                     cur = nh2;
                     br = m2;
                     prev_iw = i2.unwrap();
@@ -3158,7 +3007,7 @@ impl Qwen4Model {
             for _ in 0..iters {
                 let mut cur = x_h.clone();
                 for l in &self.layers {
-                    cur = self.moe_block(&cur, &l.mlp)?;
+                    cur = self.moe_block(&cur, &l.mlp, false)?;
                 }
                 eval([&cur])?;
             }
@@ -3207,7 +3056,7 @@ impl Qwen4Model {
                 for (i, l) in self.layers.iter().enumerate() {
                     if let AttnWeights::Full(fw) = &l.attn {
                         let mut st = cache.layers[i].clone();
-                        cur = self.full_attention(&cur, fw, &mut st)?;
+                        cur = self.full_attention(&cur, fw, &mut st, false)?;
                     }
                 }
                 eval([&cur])?;
@@ -3255,6 +3104,12 @@ fn sample_token_lazy(logits: &Array, temperature: f32) -> Result<Array> {
             .divide(Array::from_f32(temperature))?;
         Ok(ops::softmax_axis(scaled, -1, true)?)
     }
+}
+
+/// Probability the drafter gives its own greedy token.
+fn draft_confidence(logits: &Array) -> Result<Array> {
+    let flat = logits.reshape(&[-1])?.as_dtype(Dtype::Float32)?;
+    Ok(ops::softmax_axis(flat, -1, true)?.max(false)?)
 }
 
 fn finish_sample(arr: &Array, temperature: f32, top_p: f32, top_k: u32) -> Result<u32> {
@@ -3393,6 +3248,13 @@ pub fn spawn_qwen4_worker(path: PathBuf) -> Result<Qwen4Worker> {
                         Qwen4Command::Shutdown => break,
                     }
                 }
+
+                // MLX keeps freed buffers for reuse: hand them back to macOS.
+                drop(prefix_pool);
+                drop(model);
+                if let Err(e) = memory::clear_cache() {
+                    tracing::error!("Could not release the model memory: {e}");
+                }
             });
         })?;
 
@@ -3412,8 +3274,7 @@ pub fn spawn_qwen4_worker(path: PathBuf) -> Result<Qwen4Worker> {
     }
 }
 
-/// Compute checkpoint boundaries (system prompt end + pre-last-turn end) for
-/// instant prefix KV/SSM/PLE cache reuse on multi-turn & shared system prompts.
+/// End of the system prompt, where a checkpoint lets other conversations reuse it.
 fn compute_qwen4_boundaries(
     tokenizer: &Qwen4Tokenizer,
     messages: &[crate::backend::traits::ChatMessage],
@@ -3424,22 +3285,49 @@ fn compute_qwen4_boundaries(
     }
     let mut bounds = Vec::new();
     if messages[0].role == "system" {
-        let sys_toks = tokenizer.render_chat_tokens(&messages[..1]);
-        // Strip the trailing `<|im_start|>assistant\n` (3 tokens) from single-system render.
-        let sys_end = sys_toks.len().saturating_sub(3);
+        let sys_end = tokenizer.render_context_tokens(&messages[..1]).len();
         if sys_end >= 16 && sys_end < full_len {
             bounds.push(sys_end);
         }
     }
-    if messages.len() >= 3 {
-        let hist_toks = tokenizer.render_chat_tokens(&messages[..messages.len() - 1]);
-        let hist_end = hist_toks.len().saturating_sub(3);
-        if hist_end >= 16 && hist_end < full_len && !bounds.contains(&hist_end) {
-            bounds.push(hist_end);
-        }
-    }
-    bounds.sort_unstable();
     bounds
+}
+
+/// Expert routes are sorted from this many on.
+const MOE_SORT_MIN_ROUTES: usize = 64;
+
+/// Layers encoded before a verify pass is handed to the GPU, so it starts while the CPU
+/// still builds the rest. Scheduling only: no output bit depends on it.
+const VERIFY_DISPATCH_LAYERS: usize = 10;
+
+/// A further draft joins the verify pass only when the whole chain is at least this likely:
+/// below it, the extra row costs more than the tokens it saves.
+const MIN_DRAFT_CHAIN_PROBABILITY: f32 = 0.5;
+
+/// Prompt passes never cross a multiple of this many tokens.
+const PREFILL_BLOCK: usize = 4096;
+
+/// Ends of the prefill passes after `pos`, in order.
+///
+/// BF16 rounding makes the greedy text depend on how the prompt is split, so the split is
+/// part of the contract: the cached prefixes, then the start of the generation prompt, then
+/// the last token alone, which is the only one to produce logits.
+fn prefill_stops(
+    boundaries: &[usize],
+    generation_start: Option<usize>,
+    pos: usize,
+    len: usize,
+) -> Vec<usize> {
+    let mut stops: Vec<usize> = boundaries
+        .iter()
+        .copied()
+        .chain(generation_start)
+        .chain([len.saturating_sub(1), len])
+        .filter(|&stop| stop > pos && stop <= len)
+        .collect();
+    stops.sort_unstable();
+    stops.dedup();
+    stops
 }
 
 fn serve_qwen4(
@@ -3465,11 +3353,12 @@ fn serve_qwen4(
         .mtp
         .as_ref()
         .filter(|_| std::env::var("VELOX_DISABLE_MTP").as_deref() != Ok("1"));
+    // Verify passes of five rows or more round differently from one-token decoding.
     let draft_k: usize = std::env::var("VELOX_MTP_K")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(2)
-        .clamp(1, 6);
+        .clamp(1, 3);
 
     // 1) Restore longest matching cached prefix (system prompt or prior turn).
     let (mut pos, mut cache) = match prefix_pool.best_match(&prompt_ids) {
@@ -3480,19 +3369,38 @@ fn serve_qwen4(
         None => (0, Qwen4Cache::new(&model.config, model.ple.as_ref())?),
     };
 
+    if std::env::var("VELOX_DUMP_PROMPT").as_deref() == Ok("1") {
+        let dump = prompt_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = std::fs::write("/tmp/velox-prompt-ids.txt", dump);
+    }
+
     // 2) Chunked prefill with checkpoint saves at system/turn boundaries.
-    const CHUNK: usize = 512;
+    let chunk: usize = std::env::var("VELOX_PREFILL_CHUNK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(PREFILL_BLOCK)
+        .max(1);
     let boundaries = compute_qwen4_boundaries(tokenizer, &request.messages, prompt_ids.len());
-    let mut stop_points: Vec<usize> = boundaries
-        .into_iter()
-        .filter(|&b| b > pos && b < prompt_ids.len())
-        .collect();
-    stop_points.push(prompt_ids.len());
+    // The next turn repeats this prompt up to the assistant header, so that is the checkpoint
+    // it resumes from.
+    let generation_start = tokenizer.generation_prompt_start(&prompt_ids);
+    let stop_points = prefill_stops(
+        &boundaries,
+        generation_start,
+        pos,
+        prompt_ids.len(),
+    );
 
     let mut logits_opt: Option<Array> = None;
     for target in stop_points {
         while pos < target {
-            let end = (pos + CHUNK).min(target);
+            let end = (pos + chunk)
+                .min(target)
+                .min((pos / PREFILL_BLOCK + 1) * PREFILL_BLOCK);
             let is_final_chunk = end == prompt_ids.len();
             let chunk_ids = &prompt_ids[pos..end];
 
@@ -3537,13 +3445,10 @@ fn serve_qwen4(
             }
             pos = end;
         }
-        if target < prompt_ids.len() {
+        if boundaries.contains(&target) || generation_start == Some(target) {
             prefix_pool.store(prompt_ids[..target].to_vec(), cache.clone());
         }
     }
-
-    // Save end-of-prompt checkpoint so immediate follow-up turns reuse 100% of this prompt!
-    prefix_pool.store(prompt_ids.clone(), cache.clone());
 
     let logits = logits_opt.ok_or_else(|| anyhow!("prefill produced no logits"))?;
 
@@ -3680,6 +3585,7 @@ fn serve_qwen4(
                             ops::indexing::argmax(&d1_logits, false)?.reshape(&[1, 1])?;
                         let mut d_h = d1_h_all.index((.., -1.., ..));
                         draft_arrs.push(d_tok_arr.clone());
+                        let mut confidences = vec![draft_confidence(&d1_logits)?];
 
                         for _ in 1..k {
                             let (dj_logits_opt, dj_h) = model.forward_mtp_arr(
@@ -3689,8 +3595,11 @@ fn serve_qwen4(
                                 &mut cache.mtp_state,
                                 true,
                             )?;
-                            d_tok_arr = ops::indexing::argmax(&dj_logits_opt.unwrap(), false)?
-                                .reshape(&[1, 1])?;
+                            let dj_logits = dj_logits_opt
+                                .ok_or_else(|| anyhow!("MTP draft produced no logits"))?;
+                            confidences.push(draft_confidence(&dj_logits)?);
+                            d_tok_arr =
+                                ops::indexing::argmax(&dj_logits, false)?.reshape(&[1, 1])?;
                             draft_arrs.push(d_tok_arr.clone());
                             d_h = dj_h;
                         }
@@ -3705,8 +3614,9 @@ fn serve_qwen4(
                                 .as_dtype(Dtype::Uint32)?
                         };
                         {
-                            let mut to_eval = Vec::with_capacity(6);
+                            let mut to_eval = Vec::with_capacity(6 + confidences.len());
                             to_eval.push(&all_drafts_u32);
+                            to_eval.extend(confidences.iter());
                             if let LayerState::Full {
                                 keys,
                                 values,
@@ -3726,7 +3636,14 @@ fn serve_qwen4(
                             }
                             eval(to_eval)?;
                         }
-                        for &id in all_drafts_u32.as_slice::<u32>() {
+                        let mut chain = 1.0f32;
+                        for (&id, confidence) in
+                            all_drafts_u32.as_slice::<u32>().iter().zip(&confidences)
+                        {
+                            chain *= confidence.item_cast::<f32>();
+                            if !draft_ids.is_empty() && chain < MIN_DRAFT_CHAIN_PROBABILITY {
+                                break;
+                            }
                             draft_ids.push(id);
                             if tokenizer.is_eos(id) {
                                 break;
@@ -4105,4 +4022,26 @@ fn serve_qwen4(
         completion_tokens,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_stops_before_the_generation_header_and_the_last_token() {
+        assert_eq!(prefill_stops(&[], Some(46), 0, 50), [46, 49, 50]);
+        assert_eq!(prefill_stops(&[20], Some(46), 20, 50), [46, 49, 50]);
+        assert_eq!(prefill_stops(&[49], None, 0, 50), [49, 50]);
+    }
+
+    #[test]
+    fn attention_rows_split_where_mlx_changes_its_kernel() {
+        assert!(sdpa_rows_share_a_plan(50, 52));
+        assert!(sdpa_rows_share_a_plan(1021, 1023));
+        assert!(!sdpa_rows_share_a_plan(1022, 1024));
+        assert!(!sdpa_rows_share_a_plan(1024, 1026));
+        assert!(sdpa_rows_share_a_plan(1025, 1027));
+        assert!(!sdpa_rows_share_a_plan(50, 58));
+    }
 }

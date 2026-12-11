@@ -1,11 +1,11 @@
-use crate::api::tool_calling;
+use crate::api::prompt_tools::{inject_tools, render_turns, PastCall, Turn};
+use crate::api::tool_calling::{self, split_answer, AnswerFormat, TextParameters};
 use crate::backend::traits::*;
-use crate::server::sse::{
-    anthropic_messages_sse_with_tools, openai_chat_sse, openai_chat_sse_with_tools,
-};
+use crate::server::sse::{anthropic_messages_sse, openai_chat_sse};
 use crate::server::AppState;
 use axum::{
     extract::State,
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -94,6 +94,8 @@ pub struct Message {
     pub tool_calls: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    #[serde(default, alias = "reasoning", skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -135,33 +137,10 @@ async fn chat_completions(
         Err(e) => return error_json("model_not_found", format!("Model load failed: {e}")),
     };
 
-    let mut messages: Vec<ChatMessage> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let mut content = extract_text_content(&m.content);
-            if let Some(calls) = &m.tool_calls {
-                for call in calls {
-                    if let Some(func) = call.get("function") {
-                        let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let args = func.get("arguments").cloned().unwrap_or(serde_json::json!({}));
-                        let block = serde_json::json!({ "name": name, "arguments": args });
-                        if !content.is_empty() {
-                            content.push('\n');
-                        }
-                        content.push_str(&format!("<tool_call>{block}</tool_call>"));
-                    }
-                }
-            }
-            ChatMessage {
-                role: m.role.clone(),
-                content,
-            }
-        })
-        .collect();
-
+    let turns = req.messages.iter().map(openai_turn).collect();
+    let mut messages = render_turns(turns);
     if let Some(tools) = req.tools.as_deref() {
-        inject_tools_into_messages(&mut messages, tools);
+        inject_tools(&mut messages, tools);
     }
 
     let stop_sequences = req.stop.map(|s| s.into_vec()).unwrap_or_default();
@@ -182,14 +161,17 @@ async fn chat_completions(
     };
 
     let backend = state.pool.backend_arc();
+    let format = AnswerFormat {
+        starts_in_reasoning: backend.answers_start_in_reasoning(&handle),
+        tools: text_parameters(req.tools.as_deref()),
+    };
 
     if req.stream {
         let stream = match backend.generate_stream(&handle, &gen_req).await {
             Ok(s) => s,
             Err(e) => return error_json("inference_error", format!("generate_stream: {e}")),
         };
-        let parse_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-        return openai_chat_sse_with_tools(req.model.clone(), stream, parse_tools).into_response();
+        return openai_chat_sse(req.model.clone(), stream, format).into_response();
     }
 
     let result = match backend.generate(&handle, &gen_req).await {
@@ -200,9 +182,11 @@ async fn chat_completions(
         }
     };
 
+    let (reasoning, answer) = split_answer(&result.text, &format);
+
     // Tool-calling extraction (Hermes / OpenAI format) when caller passed tools.
-    let (clean_text, tool_calls) = if req.tools.is_some() {
-        let parsed = tool_calling::parse_tool_calls(&result.text);
+    let (clean_text, tool_calls) = if let Some(tools) = &format.tools {
+        let parsed = tool_calling::parse_tool_calls(answer, tools);
         if !parsed.calls.is_empty() {
             (
                 parsed.cleaned_text,
@@ -224,10 +208,10 @@ async fn chat_completions(
                 ),
             )
         } else {
-            (result.text.clone(), None)
+            (answer.to_string(), None)
         }
     } else {
-        (result.text.clone(), None)
+        (answer.to_string(), None)
     };
 
     let mut message_value = serde_json::json!({
@@ -238,6 +222,9 @@ async fn chat_completions(
             serde_json::Value::String(clean_text)
         },
     });
+    if !reasoning.is_empty() {
+        message_value["reasoning_content"] = serde_json::json!(reasoning);
+    }
     if let Some(tc) = tool_calls.as_ref() {
         message_value["tool_calls"] = serde_json::Value::Array(tc.clone());
     }
@@ -343,12 +330,16 @@ async fn completions(
     };
 
     let backend = state.pool.backend_arc();
+    let format = AnswerFormat {
+        starts_in_reasoning: backend.answers_start_in_reasoning(&handle),
+        tools: None,
+    };
     if req.stream {
         let stream = match backend.generate_stream(&handle, &gen_req).await {
             Ok(s) => s,
             Err(e) => return error_json("inference_error", format!("generate_stream: {e}")),
         };
-        return openai_chat_sse(req.model.clone(), stream).into_response();
+        return openai_chat_sse(req.model.clone(), stream, format).into_response();
     }
 
     let result = match backend.generate(&handle, &gen_req).await {
@@ -363,7 +354,7 @@ async fn completions(
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
         "model": req.model,
         "choices": [{
-            "text": result.text,
+            "text": split_answer(&result.text, &format).1,
             "index": 0,
             "logprobs": null,
             "finish_reason": result.finish_reason,
@@ -382,10 +373,15 @@ async fn completions(
 // ---------------------------------------------------------------------------
 
 fn error_json(kind: &str, msg: String) -> Response {
-    Json(serde_json::json!({
+    let status = match kind {
+        "invalid_request" => StatusCode::BAD_REQUEST,
+        "model_not_found" => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let body = Json(serde_json::json!({
         "error": { "message": msg, "type": kind }
-    }))
-    .into_response()
+    }));
+    (status, body).into_response()
 }
 
 /// Extract plain text from an OpenAI-shaped `content` field.
@@ -485,15 +481,11 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
             });
         }
     }
-    for m in &req.messages {
-        chat_messages.push(ChatMessage {
-            role: m.role.clone(),
-            content: extract_anthropic_text(&m.content),
-        });
-    }
+    let turns = req.messages.iter().flat_map(anthropic_turns).collect();
+    chat_messages.extend(render_turns(turns));
 
     if let Some(tools) = req.tools.as_deref() {
-        inject_tools_into_messages(&mut chat_messages, tools);
+        inject_tools(&mut chat_messages, tools);
     }
 
     let gen_req = GenerateRequest {
@@ -512,14 +504,17 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
     };
 
     let backend = state.pool.backend_arc();
+    let format = AnswerFormat {
+        starts_in_reasoning: backend.answers_start_in_reasoning(&handle),
+        tools: text_parameters(req.tools.as_deref()),
+    };
 
     if req.stream {
         let stream = match backend.generate_stream(&handle, &gen_req).await {
             Ok(s) => s,
             Err(e) => return error_json("inference_error", format!("generate_stream: {e}")),
         };
-        let parse_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-        return anthropic_messages_sse_with_tools(req.model.clone(), stream, parse_tools)
+        return anthropic_messages_sse(req.model.clone(), stream, format)
             .into_response();
     }
 
@@ -530,8 +525,18 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
 
     let mut content_blocks: Vec<serde_json::Value> = Vec::new();
 
-    if req.tools.is_some() {
-        let parsed = tool_calling::parse_tool_calls(&result.text);
+    let (reasoning, answer) = split_answer(&result.text, &format);
+    if !reasoning.is_empty() {
+        content_blocks.push(serde_json::json!({
+            "type": "thinking",
+            "thinking": reasoning,
+            "signature": "",
+        }));
+    }
+    let blocks_before_answer = content_blocks.len();
+
+    if let Some(tools) = &format.tools {
+        let parsed = tool_calling::parse_tool_calls(answer, tools);
         if !parsed.cleaned_text.trim().is_empty() {
             content_blocks.push(serde_json::json!({
                 "type": "text",
@@ -550,10 +555,10 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
         }
     }
 
-    if content_blocks.is_empty() {
+    if content_blocks.len() == blocks_before_answer {
         content_blocks.push(serde_json::json!({
             "type": "text",
-            "text": result.text,
+            "text": answer,
         }));
     }
 
@@ -586,104 +591,89 @@ async fn messages(State(state): State<AppState>, Json(req): Json<AnthropicReq>) 
     .into_response()
 }
 
-/// Anthropic content can be a plain string or an array of content blocks
-/// (`text`, `tool_use`, `tool_result`).
+/// Text of an Anthropic `content` field, a plain string or an array of blocks.
 fn extract_anthropic_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(parts) => parts
             .iter()
-            .filter_map(|p| match p.get("type").and_then(|v| v.as_str()) {
-                Some("text") => p.get("text").and_then(|v| v.as_str()).map(String::from),
-                Some("tool_use") => {
-                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                    let input = p.get("input").cloned().unwrap_or(serde_json::json!({}));
-                    let block = serde_json::json!({ "name": name, "arguments": input });
-                    Some(format!("<tool_call>{block}</tool_call>"))
-                }
-                Some("tool_result") => {
-                    let content = p.get("content").map(extract_anthropic_text).unwrap_or_default();
-                    let id = p.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
-                    Some(format!("<tool_response id=\"{id}\">{content}</tool_response>"))
-                }
-                _ => None,
-            })
+            .filter(|p| block_type(p) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
     }
 }
 
-/// Inject OpenAI or Anthropic tool definitions into the system message using
-/// Qwen3.5 / Qwen4's native `<tools></tools>` block format so models actually
-/// see available functions and emit `<tool_call>` blocks.
-fn inject_tools_into_messages(messages: &mut Vec<ChatMessage>, tools: &[serde_json::Value]) {
-    if tools.is_empty() {
-        return;
-    }
-    if messages
-        .first()
-        .is_some_and(|m| m.role == "system" && m.content.contains("<tools>"))
-    {
-        return;
-    }
+fn block_type(block: &serde_json::Value) -> Option<&str> {
+    block.get("type").and_then(|v| v.as_str())
+}
 
-    let mut block = String::from(
-        "# Tools\n\n\
-         You may call one or more functions to assist with the user query.\n\n\
-         You are provided with function signatures within <tools></tools> XML tags:\n\
-         <tools>\n",
-    );
-    for tool in tools {
-        let normalized = if tool.get("type").and_then(|v| v.as_str()) == Some("function")
-            && tool.get("function").is_some()
-        {
-            tool.clone()
-        } else if let Some(func) = tool.get("function") {
-            serde_json::json!({ "type": "function", "function": func })
-        } else if tool.get("input_schema").is_some() {
-            // Anthropic tool format -> OpenAI function schema.
-            serde_json::json!({
-                "type": "function",
-                "function": {
-                    "name": tool.get("name").cloned().unwrap_or(serde_json::json!("")),
-                    "description": tool.get("description").cloned().unwrap_or(serde_json::json!("")),
-                    "parameters": tool.get("input_schema").cloned().unwrap_or(serde_json::json!({"type": "object", "properties": {}})),
-                }
-            })
-        } else {
-            serde_json::json!({ "type": "function", "function": tool })
-        };
-        if let Ok(s) = serde_json::to_string(&normalized) {
-            block.push_str(&s);
-            block.push('\n');
-        }
-    }
-    block.push_str(
-        "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
-         <tool_call>\n\
-         <function={function-name}>\n\
-         <parameter={parameter-name}>\n\
-         {parameter-value}\n\
-         </parameter>\n\
-         </function>\n\
-         </tool_call>",
-    );
+fn string_field(value: &serde_json::Value, field: &str) -> Option<String> {
+    value.get(field).and_then(|v| v.as_str()).map(String::from)
+}
 
-    if let Some(first) = messages.first_mut().filter(|m| m.role == "system") {
-        if !first.content.is_empty() {
-            first.content.push_str("\n\n");
-        }
-        first.content.push_str(&block);
-    } else {
-        messages.insert(
-            0,
-            ChatMessage {
-                role: "system".into(),
-                content: block,
-            },
-        );
+fn openai_turn(message: &Message) -> Turn {
+    let calls = message.tool_calls.iter().flatten().filter_map(|call| {
+        let function = call.get("function")?;
+        Some(PastCall {
+            id: string_field(call, "id"),
+            name: string_field(function, "name")?,
+            arguments: function.get("arguments").cloned().unwrap_or_default(),
+        })
+    });
+    Turn {
+        role: message.role.clone(),
+        content: extract_text_content(&message.content),
+        reasoning: message.reasoning_content.clone().unwrap_or_default(),
+        calls: calls.collect(),
+        tool_call_id: message.tool_call_id.clone(),
     }
+}
+
+/// An Anthropic message carries its tool results inside a user message; each becomes a
+/// `tool` turn, placed before the text the user wrote.
+fn anthropic_turns(message: &AnthroMsg) -> Vec<Turn> {
+    let blocks = message.content.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut turns: Vec<Turn> = blocks
+        .iter()
+        .filter(|block| block_type(block) == Some("tool_result"))
+        .map(|block| Turn {
+            role: "tool".into(),
+            content: block.get("content").map(extract_anthropic_text).unwrap_or_default(),
+            tool_call_id: string_field(block, "tool_use_id"),
+            ..Turn::default()
+        })
+        .collect();
+
+    let calls = blocks.iter().filter(|block| block_type(block) == Some("tool_use")).filter_map(|block| {
+        Some(PastCall {
+            id: string_field(block, "id"),
+            name: string_field(block, "name")?,
+            arguments: block.get("input").cloned().unwrap_or_default(),
+        })
+    });
+    let reasoning = blocks
+        .iter()
+        .filter(|block| block_type(block) == Some("thinking"))
+        .filter_map(|block| string_field(block, "thinking"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let turn = Turn {
+        role: message.role.clone(),
+        content: extract_anthropic_text(&message.content),
+        reasoning,
+        calls: calls.collect(),
+        tool_call_id: None,
+    };
+    if turns.is_empty() || !turn.content.is_empty() {
+        turns.push(turn);
+    }
+    turns
+}
+
+fn text_parameters(tools: Option<&[serde_json::Value]>) -> Option<TextParameters> {
+    tools.filter(|tools| !tools.is_empty()).map(TextParameters::from_tools)
 }
 
 // ---------------------------------------------------------------------------

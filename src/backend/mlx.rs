@@ -665,6 +665,12 @@ impl InferenceBackend for MlxBackend {
         anyhow::bail!("Embeddings are not yet implemented in the MLX backend")
     }
 
+    fn answers_start_in_reasoning(&self, handle: &ModelHandle) -> bool {
+        self.loaded
+            .get(&handle.id)
+            .is_some_and(|worker| matches!(**worker, LoadedWorker::Qwen4Moe(_)))
+    }
+
     fn backend_name(&self) -> &str {
         "mlx"
     }

@@ -13,6 +13,7 @@
 //! markers across token boundaries during SSE streaming.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ToolDefinition {
@@ -58,6 +59,7 @@ pub struct ParsedCall {
 /// Incremental output produced by [`StreamingToolParser`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamToolEvent {
+    Reasoning(String),
     Text(String),
     ToolCall(ParsedCall),
 }
@@ -73,11 +75,47 @@ pub struct StreamingToolParser {
     in_tool_call: bool,
     pending: String,
     tool_buf: String,
+    text_parameters: TextParameters,
+}
+
+/// Parameters declared as plain text, by function and name. Their value is kept as written,
+/// so the content of a `.json` file stays text instead of becoming an object.
+#[derive(Debug, Default, Clone)]
+pub struct TextParameters(HashSet<(String, String)>);
+
+impl TextParameters {
+    pub fn from_tools(tools: &[serde_json::Value]) -> Self {
+        let mut declared = HashSet::new();
+        for tool in tools {
+            let function = tool.get("function").unwrap_or(tool);
+            let Some(name) = function.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let properties = function
+                .get("parameters")
+                .or_else(|| function.get("input_schema"))
+                .and_then(|schema| schema.get("properties"))
+                .and_then(|v| v.as_object());
+            for (parameter, schema) in properties.into_iter().flatten() {
+                if schema.get("type").and_then(|v| v.as_str()) == Some("string") {
+                    declared.insert((name.to_string(), parameter.clone()));
+                }
+            }
+        }
+        Self(declared)
+    }
+
+    fn contains(&self, function: &str, parameter: &str) -> bool {
+        self.0.contains(&(function.to_string(), parameter.to_string()))
+    }
 }
 
 impl StreamingToolParser {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(text_parameters: TextParameters) -> Self {
+        Self {
+            text_parameters,
+            ..Self::default()
+        }
     }
 
     /// Feed a newly decoded token delta and return any complete events ready
@@ -119,7 +157,7 @@ impl StreamingToolParser {
                     self.tool_buf.clear();
                     self.in_tool_call = false;
 
-                    if let Some(call) = parse_tool_payload(&payload) {
+                    if let Some(call) = parse_tool_payload(&payload, &self.text_parameters) {
                         events.push(StreamToolEvent::ToolCall(call));
                     } else if !payload.is_empty() {
                         // Malformed block: do not silently swallow output.
@@ -147,7 +185,7 @@ impl StreamingToolParser {
             self.tool_buf.push_str(&self.pending);
             self.pending.clear();
             let trimmed = self.tool_buf.trim();
-            if let Some(call) = parse_tool_payload(trimmed) {
+            if let Some(call) = parse_tool_payload(trimmed, &self.text_parameters) {
                 events.push(StreamToolEvent::ToolCall(call));
             } else if !self.tool_buf.is_empty() {
                 events.push(StreamToolEvent::Text(format!("{OPEN_TAG}{}", self.tool_buf)));
@@ -158,7 +196,7 @@ impl StreamingToolParser {
             // Check Mistral `[TOOL_CALLS]` or bare JSON if the whole trailing buffer
             // wasn't already emitted.
             let remaining = std::mem::take(&mut self.pending);
-            let parsed = parse_tool_calls(&remaining);
+            let parsed = parse_tool_calls(&remaining, &self.text_parameters);
             if !parsed.calls.is_empty() {
                 if !parsed.cleaned_text.is_empty() {
                     events.push(StreamToolEvent::Text(parsed.cleaned_text));
@@ -171,6 +209,82 @@ impl StreamingToolParser {
             }
         }
         events
+    }
+}
+
+const REASONING_END: &str = "</think>";
+
+/// How to read the raw text of an answer.
+#[derive(Debug, Default, Clone)]
+pub struct AnswerFormat {
+    /// The prompt already opened the reasoning block, so the answer starts inside it.
+    pub starts_in_reasoning: bool,
+    /// Set when the request declares tools.
+    pub tools: Option<TextParameters>,
+}
+
+/// Splits an answer into reasoning, text and tool calls as it is generated. A tool call
+/// quoted in the reasoning is not a call.
+#[derive(Debug)]
+pub struct AnswerParser {
+    in_reasoning: bool,
+    pending: String,
+    tools: Option<StreamingToolParser>,
+}
+
+impl AnswerParser {
+    pub fn new(format: AnswerFormat) -> Self {
+        Self {
+            in_reasoning: format.starts_in_reasoning,
+            pending: String::new(),
+            tools: format.tools.map(StreamingToolParser::new),
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> Vec<StreamToolEvent> {
+        if !self.in_reasoning {
+            return self.push_answer(delta);
+        }
+        self.pending.push_str(delta);
+        let mut events = Vec::new();
+        if let Some(end) = self.pending.find(REASONING_END) {
+            let reasoning = std::mem::take(&mut self.pending);
+            self.in_reasoning = false;
+            events.push(StreamToolEvent::Reasoning(reasoning[..end].to_string()));
+            events.extend(self.push_answer(&reasoning[end + REASONING_END.len()..]));
+        } else {
+            let keep = longest_tag_prefix_suffix(&self.pending, REASONING_END);
+            let ready = self.pending.len() - keep;
+            events.push(StreamToolEvent::Reasoning(self.pending.drain(..ready).collect()));
+        }
+        events.retain(|event| !matches!(event, StreamToolEvent::Reasoning(text) if text.is_empty()));
+        events
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamToolEvent> {
+        if self.in_reasoning && !self.pending.is_empty() {
+            return vec![StreamToolEvent::Reasoning(std::mem::take(&mut self.pending))];
+        }
+        self.tools.as_mut().map(StreamingToolParser::finish).unwrap_or_default()
+    }
+
+    fn push_answer(&mut self, delta: &str) -> Vec<StreamToolEvent> {
+        match &mut self.tools {
+            Some(tools) => tools.push(delta),
+            None if delta.is_empty() => Vec::new(),
+            None => vec![StreamToolEvent::Text(delta.to_string())],
+        }
+    }
+}
+
+/// Splits a complete answer into its trimmed reasoning and the rest.
+pub fn split_answer<'a>(text: &'a str, format: &AnswerFormat) -> (&'a str, &'a str) {
+    if !format.starts_in_reasoning {
+        return ("", text);
+    }
+    match text.split_once(REASONING_END) {
+        Some((reasoning, answer)) => (reasoning.trim(), answer),
+        None => (text.trim(), ""),
     }
 }
 
@@ -190,7 +304,7 @@ fn longest_tag_prefix_suffix(haystack: &str, tag: &str) -> usize {
 
 /// Try to extract tool calls from a model's raw output. Always returns; an
 /// empty `calls` list means "no tool call detected".
-pub fn parse_tool_calls(text: &str) -> ParsedToolCalls {
+pub fn parse_tool_calls(text: &str, text_parameters: &TextParameters) -> ParsedToolCalls {
     let mut out = ParsedToolCalls::default();
     let mut cleaned = String::with_capacity(text.len());
 
@@ -209,7 +323,7 @@ pub fn parse_tool_calls(text: &str) -> ParsedToolCalls {
             }
         };
         let payload = text[inner_start..abs_end].trim();
-        if let Some(call) = parse_tool_payload(payload) {
+        if let Some(call) = parse_tool_payload(payload, text_parameters) {
             out.calls.push(call);
         }
         cursor = abs_end + CLOSE_TAG.len();
@@ -245,7 +359,7 @@ pub fn parse_tool_calls(text: &str) -> ParsedToolCalls {
 /// Parse the inner payload of a `<tool_call>...</tool_call>` block.
 /// Supports both JSON (`{"name": ..., "arguments": ...}`) and Qwen3.5/Qwen4 XML
 /// (`<function=name><parameter=key>value</parameter></function>`).
-fn parse_tool_payload(payload: &str) -> Option<ParsedCall> {
+fn parse_tool_payload(payload: &str, text_parameters: &TextParameters) -> Option<ParsedCall> {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
         return None;
@@ -253,12 +367,12 @@ fn parse_tool_payload(payload: &str) -> Option<ParsedCall> {
     if let Some(call) = parse_single_call(trimmed) {
         return Some(call);
     }
-    parse_qwen_xml_call(trimmed)
+    parse_qwen_xml_call(trimmed, text_parameters)
 }
 
 /// Parse Qwen3.5/Qwen4 XML tool call payload:
 /// `<function=read_file><parameter=path>src/main.rs</parameter></function>`
-fn parse_qwen_xml_call(payload: &str) -> Option<ParsedCall> {
+fn parse_qwen_xml_call(payload: &str, text_parameters: &TextParameters) -> Option<ParsedCall> {
     let fn_start = payload.find("<function=")?;
     let name_start = fn_start + "<function=".len();
     let name_end = payload[name_start..].find('>')? + name_start;
@@ -288,9 +402,13 @@ fn parse_qwen_xml_call(payload: &str) -> Option<ParsedCall> {
             break;
         };
         let val_end = val_start + val_rel_end;
-        let raw_val = body[val_start..val_end].trim();
-        let parsed_val = serde_json::from_str::<serde_json::Value>(raw_val)
-            .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string()));
+        let raw_val = strip_layout_newlines(&body[val_start..val_end]);
+        let as_text = || serde_json::Value::String(raw_val.to_string());
+        let parsed_val = if text_parameters.contains(&name, &key) {
+            as_text()
+        } else {
+            serde_json::from_str::<serde_json::Value>(raw_val).unwrap_or_else(|_| as_text())
+        };
         if !key.is_empty() {
             params.insert(key, parsed_val);
         }
@@ -301,6 +419,19 @@ fn parse_qwen_xml_call(payload: &str) -> Option<ParsedCall> {
         name,
         arguments_json: serde_json::Value::Object(params).to_string(),
     })
+}
+
+/// Removes the single line break the format puts on each side of a value. The rest, such as
+/// the indentation of a piece of code, belongs to the value.
+fn strip_layout_newlines(value: &str) -> &str {
+    let value = value
+        .strip_prefix("\r\n")
+        .or_else(|| value.strip_prefix('\n'))
+        .unwrap_or(value);
+    value
+        .strip_suffix("\r\n")
+        .or_else(|| value.strip_suffix('\n'))
+        .unwrap_or(value)
 }
 
 fn parse_mistral_array(after_tag: &str) -> Option<Vec<ParsedCall>> {
@@ -362,7 +493,7 @@ mod tests {
     #[test]
     fn parses_hermes_format() {
         let text = "Sure, let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n";
-        let out = parse_tool_calls(text);
+        let out = parse_tool_calls(text, &TextParameters::default());
         assert_eq!(out.calls.len(), 1);
         assert_eq!(out.calls[0].name, "get_weather");
         assert!(out.calls[0].arguments_json.contains("Paris"));
@@ -372,7 +503,7 @@ mod tests {
     #[test]
     fn parses_qwen_xml_format() {
         let text = "Reading file.\n<tool_call>\n<function=read_file>\n<parameter=path>src/main.rs</parameter>\n<parameter=limit>50</parameter>\n</function>\n</tool_call>";
-        let out = parse_tool_calls(text);
+        let out = parse_tool_calls(text, &TextParameters::default());
         assert_eq!(out.calls.len(), 1);
         assert_eq!(out.calls[0].name, "read_file");
         let args: serde_json::Value = serde_json::from_str(&out.calls[0].arguments_json).unwrap();
@@ -382,9 +513,49 @@ mod tests {
     }
 
     #[test]
+    fn text_parameters_keep_indentation_and_json_content() {
+        let tools = [serde_json::json!({"type": "function", "function": {
+            "name": "create_file",
+            "parameters": {"type": "object", "properties": {
+                "content": {"type": "string"}, "mode": {"type": "integer"}
+            }}
+        }})];
+        let text = "<tool_call>\n<function=create_file>\n<parameter=content>\n    {\"a\": 1}\n\n</parameter>\n<parameter=mode>\n420\n</parameter>\n</function>\n</tool_call>";
+        let out = parse_tool_calls(text, &TextParameters::from_tools(&tools));
+        let args: serde_json::Value = serde_json::from_str(&out.calls[0].arguments_json).unwrap();
+        assert_eq!(args["content"], "    {\"a\": 1}\n");
+        assert_eq!(args["mode"], 420);
+    }
+
+    #[test]
+    fn a_call_quoted_in_the_reasoning_is_not_a_call() {
+        let format = AnswerFormat {
+            starts_in_reasoning: true,
+            tools: Some(TextParameters::default()),
+        };
+        let call = "<tool_call>{\"name\":\"ls\",\"arguments\":{}}</tool_call>";
+        let mut parser = AnswerParser::new(format.clone());
+        let mut events = Vec::new();
+        for chunk in ["Voir <tool_call>x</tool_call>", ".</th", "ink>Oui ", call] {
+            events.extend(parser.push(chunk));
+        }
+        events.extend(parser.finish());
+        assert_eq!(
+            events,
+            vec![
+                StreamToolEvent::Reasoning("Voir <tool_call>x</tool_call>".into()),
+                StreamToolEvent::Reasoning(".".into()),
+                StreamToolEvent::Text("Oui ".into()),
+                StreamToolEvent::ToolCall(ParsedCall { name: "ls".into(), arguments_json: "{}".into() }),
+            ]
+        );
+        assert_eq!(split_answer("Il salue.\n</think>Oui", &format), ("Il salue.", "Oui"));
+    }
+
+    #[test]
     fn parses_mistral_format() {
         let text = "Checking...[TOOL_CALLS][{\"name\":\"search\",\"arguments\":{\"q\":\"velox\"}}]";
-        let out = parse_tool_calls(text);
+        let out = parse_tool_calls(text, &TextParameters::default());
         assert_eq!(out.calls.len(), 1);
         assert_eq!(out.calls[0].name, "search");
         assert_eq!(out.cleaned_text, "Checking...");
@@ -393,7 +564,7 @@ mod tests {
     #[test]
     fn parses_bare_json_fallback() {
         let text = "{\"name\": \"add\", \"arguments\": {\"a\": 1, \"b\": 2}}";
-        let out = parse_tool_calls(text);
+        let out = parse_tool_calls(text, &TextParameters::default());
         assert_eq!(out.calls.len(), 1);
         assert_eq!(out.calls[0].name, "add");
         assert!(out.cleaned_text.is_empty());
@@ -402,7 +573,7 @@ mod tests {
     #[test]
     fn no_call_returns_original_text() {
         let text = "Just a plain answer.";
-        let out = parse_tool_calls(text);
+        let out = parse_tool_calls(text, &TextParameters::default());
         assert!(out.calls.is_empty());
         assert_eq!(out.cleaned_text, text);
     }
@@ -410,7 +581,7 @@ mod tests {
     #[test]
     fn handles_multiple_calls() {
         let text = "<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call>\nthen<tool_call>{\"name\":\"b\",\"arguments\":{}}</tool_call>";
-        let out = parse_tool_calls(text);
+        let out = parse_tool_calls(text, &TextParameters::default());
         assert_eq!(out.calls.len(), 2);
         assert_eq!(out.calls[0].name, "a");
         assert_eq!(out.calls[1].name, "b");
@@ -429,7 +600,7 @@ mod tests {
             "call><function=ls><parameter=dir>.</parameter></function></tool_call>",
         ];
 
-        let mut parser = StreamingToolParser::new();
+        let mut parser = StreamingToolParser::new(TextParameters::default());
         let mut text = String::new();
         let mut calls = Vec::new();
 
@@ -438,6 +609,7 @@ mod tests {
                 match ev {
                     StreamToolEvent::Text(t) => text.push_str(&t),
                     StreamToolEvent::ToolCall(c) => calls.push(c),
+                    StreamToolEvent::Reasoning(_) => unreachable!(),
                 }
             }
         }
@@ -445,6 +617,7 @@ mod tests {
             match ev {
                 StreamToolEvent::Text(t) => text.push_str(&t),
                 StreamToolEvent::ToolCall(c) => calls.push(c),
+                StreamToolEvent::Reasoning(_) => unreachable!(),
             }
         }
 

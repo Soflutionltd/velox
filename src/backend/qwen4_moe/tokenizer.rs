@@ -9,7 +9,14 @@ use fancy_regex::Regex;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::api::prompt_tools::TOOLS_HEADER;
 use crate::backend::traits::ChatMessage;
+
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
+/// Limits of a past call written by `prompt_tools::render_turns`.
+const CALL_START: &str = "<tool_call>\n<function=";
+const CALL_END: &str = "</function>\n</tool_call>";
 
 const QWEN4_PAT_STR: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
@@ -30,6 +37,21 @@ pub struct Qwen4Tokenizer {
     pub eos_ids: Vec<u32>,
     pub im_start_id: u32,
     pub im_end_id: u32,
+}
+
+/// Split a past assistant message into its trimmed `(reasoning, answer)`. The opening tag is
+/// optional: it belongs to the prompt, so a streamed answer comes back without it.
+fn split_reasoning(content: &str) -> (&str, &str) {
+    let first_call = content.find(CALL_START).unwrap_or(content.len());
+    match content[..first_call].find("</think>") {
+        Some(end) => {
+            let (reasoning, answer) = (&content[..end], &content[end + "</think>".len()..]);
+            let reasoning = reasoning.trim();
+            let reasoning = reasoning.strip_prefix("<think>").unwrap_or(reasoning);
+            (reasoning.trim(), answer.trim())
+        }
+        None => ("", content.trim()),
+    }
 }
 
 impl Qwen4Tokenizer {
@@ -129,73 +151,141 @@ impl Qwen4Tokenizer {
         out
     }
 
-    /// Encode text while turning Qwen4 protocol boundary tags (`<tool_call>`,
-    /// `</tool_call>`, `<tool_response>`, `</tool_response>`, `<think>`, `</think>`)
-    /// into their dedicated special token IDs.
-    fn encode_with_protocol_tags(&self, text: &str) -> Vec<u32> {
-        const TAGS: [&str; 6] = [
-            "<tool_call>",
-            "</tool_call>",
-            "<tool_response>",
-            "</tool_response>",
-            "<think>",
-            "</think>",
-        ];
-        let mut out = Vec::new();
-        let mut rest = text;
-        while !rest.is_empty() {
-            let mut next_hit: Option<(usize, &str, u32)> = None;
-            for tag in TAGS {
-                if let Some(id) = self.special_id(tag) {
-                    if let Some(pos) = rest.find(tag) {
-                        if next_hit.map_or(true, |(best, _, _)| pos < best) {
-                            next_hit = Some((pos, tag, id));
-                        }
+    /// The tool list as `_render_tools_block` writes it: plain text, then the example, whose
+    /// `<tool_call>` tags are control tokens.
+    fn encode_tools(&self, block: &str) -> Vec<u32> {
+        match block.rsplit_once(TOOL_CALL_OPEN) {
+            Some((list, example)) => {
+                let example = example.strip_suffix(TOOL_CALL_CLOSE).unwrap_or(example);
+                let mut ids = Vec::new();
+                let mut rest = list;
+                // Each schema is its own segment: the line break after it is never merged
+                // with its closing braces.
+                if let Some(schemas) = list.find("<tools>\n").map(|at| at + "<tools>\n".len()) {
+                    ids.extend(self.encode_ordinary(&list[..schemas]));
+                    rest = &list[schemas..];
+                    while let Some((schema, after)) = rest.split_once('\n').filter(|_| rest.starts_with('{')) {
+                        ids.extend(self.encode_ordinary(schema));
+                        ids.extend(self.encode_ordinary("\n"));
+                        rest = after;
                     }
                 }
+                ids.extend(self.encode_ordinary(rest));
+                ids.extend(self.encode_call(example));
+                ids
             }
-            match next_hit {
-                Some((pos, tag, id)) => {
-                    if pos > 0 {
-                        out.extend(self.encode_ordinary(&rest[..pos]));
-                    }
-                    out.push(id);
-                    rest = &rest[pos + tag.len()..];
-                }
-                None => {
-                    out.extend(self.encode_ordinary(rest));
-                    break;
-                }
-            }
+            None => self.encode_ordinary(block),
         }
-        out
     }
 
-    /// Render a conversation using Qwen4's `<|im_start|>role\ncontent<|im_end|>\n`
-    /// protocol where only protocol delimiters use special token IDs.
+    fn encode_call(&self, body: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.special_id(TOOL_CALL_OPEN).into_iter().collect();
+        let body = match body.strip_prefix('\n') {
+            Some(body) => {
+                ids.extend(self.encode_ordinary("\n"));
+                body
+            }
+            None => body,
+        };
+        ids.extend(self.encode_ordinary(body));
+        ids.extend(self.special_id(TOOL_CALL_CLOSE));
+        ids
+    }
+
+    /// Past answer followed by its tool calls. Only the tags around a call are control
+    /// tokens: the same tags quoted in the answer or in an argument stay ordinary text.
+    fn encode_answer(&self, answer: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut rest = answer;
+        while let Some(start) = rest.find(CALL_START) {
+            let body_start = start + TOOL_CALL_OPEN.len();
+            let Some(length) = rest[body_start..].find(CALL_END) else {
+                break;
+            };
+            let body_end = body_start + length + CALL_END.len() - TOOL_CALL_CLOSE.len();
+            ids.extend(self.encode_ordinary(&rest[..start]));
+            ids.extend(self.encode_call(&rest[body_start..body_end]));
+            rest = &rest[body_end + TOOL_CALL_CLOSE.len()..];
+        }
+        ids.extend(self.encode_ordinary(rest));
+        ids
+    }
+
+    /// Render a conversation the way `encoding_qwen4.py` does by default:
+    /// a leading system turn `Reasoning effort is set to high.`, then the
+    /// messages, then `<|im_start|>assistant\n<think>` with no extra newline.
     pub fn render_chat_tokens(&self, messages: &[ChatMessage]) -> Vec<u32> {
+        self.render_messages(messages, true)
+    }
+
+    /// Same rendering without the assistant generation prefix. Used so a
+    /// prefix of the conversation is an exact token prefix of the full prompt.
+    pub fn render_context_tokens(&self, messages: &[ChatMessage]) -> Vec<u32> {
+        self.render_messages(messages, false)
+    }
+
+    fn render_messages(&self, messages: &[ChatMessage], add_generation_prompt: bool) -> Vec<u32> {
         let mut ids = Vec::new();
         let nl = self.encode_ordinary("\n");
-        for m in messages {
+        // encoding_qwen4.py: (enable_thinking=None, reasoning_effort=None) maps to "high"
+        // and that instruction is inserted as the first system turn.
+        ids.push(self.im_start_id);
+        ids.extend(self.encode_ordinary("system"));
+        ids.extend(&nl);
+        ids.extend(self.encode_ordinary("Reasoning effort is set to high."));
+        // The tool list goes into that same turn, ahead of the caller's own system message.
+        let first = messages.first().filter(|m| m.role == "system");
+        let tools_start = first.and_then(|m| m.content.find(TOOLS_HEADER));
+        if let (Some(first), Some(start)) = (first, tools_start) {
+            ids.extend(self.encode_ordinary("\n\n"));
+            ids.extend(self.encode_tools(&first.content[start..]));
+        }
+        ids.push(self.im_end_id);
+        ids.extend(&nl);
+        for (index, m) in messages.iter().enumerate() {
+            let content = match tools_start.filter(|_| index == 0) {
+                Some(start) => m.content[..start].strip_suffix("\n\n").unwrap_or(&m.content[..start]),
+                None => m.content.as_str(),
+            };
+            if index == 0 && tools_start.is_some() && content.is_empty() {
+                continue;
+            }
             ids.push(self.im_start_id);
-            let role = if m.role == "tool" { "user" } else { m.role.as_str() };
+            let role = if m.role == "developer" { "system" } else { m.role.as_str() };
             ids.extend(self.encode_ordinary(role));
             ids.extend(&nl);
-            if m.role == "tool" {
-                let wrapped = format!("<tool_response>\n{}\n</tool_response>", m.content);
-                ids.extend(self.encode_with_protocol_tags(&wrapped));
-            } else if m.role == "system" || m.role == "assistant" {
-                ids.extend(self.encode_with_protocol_tags(&m.content));
-            } else {
-                ids.extend(self.encode_ordinary(&m.content));
+            match role {
+                "tool" => {
+                    ids.extend(self.encode_ordinary(content));
+                    ids.extend(&nl);
+                }
+                "assistant" => {
+                    // encoding_qwen4.py: every past assistant turn has exactly one think
+                    // block, empty when its reasoning is gone.
+                    let (reasoning, answer) = split_reasoning(content);
+                    ids.extend(self.special_id("<think>"));
+                    ids.extend(self.encode_ordinary(reasoning));
+                    ids.extend(self.special_id("</think>"));
+                    ids.extend(self.encode_answer(answer));
+                }
+                _ => ids.extend(self.encode_ordinary(content)),
             }
             ids.push(self.im_end_id);
             ids.extend(&nl);
         }
-        // Start assistant turn.
-        ids.push(self.im_start_id);
-        ids.extend(self.encode_ordinary("assistant\n"));
+        if add_generation_prompt {
+            ids.push(self.im_start_id);
+            ids.extend(self.encode_ordinary("assistant\n"));
+            if let Some(think) = self.special_id("<think>") {
+                ids.push(think);
+            }
+        }
         ids
+    }
+
+    /// Index of the last `<|im_start|>`, where the assistant turn to generate begins.
+    pub fn generation_prompt_start(&self, ids: &[u32]) -> Option<usize> {
+        ids.iter().rposition(|&id| id == self.im_start_id)
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -310,5 +400,18 @@ impl StreamingByteDecoder {
         let s = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_reasoning;
+
+    #[test]
+    fn past_answers_are_split_from_their_reasoning() {
+        assert_eq!(split_reasoning(" Bonjour \n"), ("", "Bonjour"));
+        assert_eq!(split_reasoning("<think></think>Oui"), ("", "Oui"));
+        assert_eq!(split_reasoning("Il salue.\n</think>\n\nOui"), ("Il salue.", "Oui"));
+        assert_eq!(split_reasoning("<think>Il salue.</think>Oui"), ("Il salue.", "Oui"));
     }
 }

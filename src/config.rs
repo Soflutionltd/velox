@@ -1,9 +1,21 @@
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
+
+fn local_host() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub model_dir: String,
     pub port: u16,
+    /// Address to listen on. The server has no password, so it stays on this machine
+    /// unless another address is given.
+    #[serde(default = "local_host")]
+    pub host: IpAddr,
+    /// Minutes without a request after which models leave memory. 0 keeps them loaded.
+    #[serde(default)]
+    pub idle_unload_minutes: u64,
     pub max_model_memory: String,
     pub ssd_cache_dir: String,
     pub hot_cache_pct: u8,
@@ -28,6 +40,8 @@ impl Default for ServerConfig {
         Self {
             model_dir: "~/.aura/models".into(),
             port: 8000,
+            host: local_host(),
+            idle_unload_minutes: 0,
             max_model_memory: "auto".into(),
             ssd_cache_dir: "~/.aura/cache".into(),
             hot_cache_pct: 20,

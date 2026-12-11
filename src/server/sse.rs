@@ -3,9 +3,9 @@
 //! Two response shapes are produced from the same underlying `StreamChunk`
 //! source: the OpenAI Chat Completions delta format, and the Anthropic
 //! Messages event format. Both support live incremental tool-call streaming
-//! via [`StreamingToolParser`] when tools are enabled on the request.
+//! via [`AnswerParser`] when tools are enabled on the request.
 
-use crate::api::tool_calling::{ParsedCall, StreamToolEvent, StreamingToolParser};
+use crate::api::tool_calling::{AnswerFormat, AnswerParser, ParsedCall, StreamToolEvent};
 use crate::backend::traits::StreamChunk;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use futures::stream::{Stream, StreamExt};
@@ -14,21 +14,12 @@ use std::convert::Infallible;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Wrap a `StreamChunk` stream into an OpenAI-compatible `chat.completion.chunk`
-/// SSE response (plain text mode).
+/// SSE response: reasoning goes to `delta.reasoning_content`, tool calls to
+/// `delta.tool_calls`, as `format` says how to find them.
 pub fn openai_chat_sse(
     model: String,
     upstream: impl Stream<Item = StreamChunk> + Send + 'static,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    openai_chat_sse_with_tools(model, upstream, false)
-}
-
-/// Wrap a `StreamChunk` stream into an OpenAI-compatible `chat.completion.chunk`
-/// SSE response, optionally extracting live `<tool_call>` blocks into
-/// `choices[0].delta.tool_calls` events.
-pub fn openai_chat_sse_with_tools(
-    model: String,
-    upstream: impl Stream<Item = StreamChunk> + Send + 'static,
-    parse_tools: bool,
+    format: AnswerFormat,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = unix_seconds();
@@ -36,17 +27,17 @@ pub fn openai_chat_sse_with_tools(
     struct OpenAiState {
         sent_role: bool,
         tool_index: usize,
-        parser: StreamingToolParser,
+        parser: AnswerParser,
     }
 
     let state = OpenAiState {
         sent_role: false,
         tool_index: 0,
-        parser: StreamingToolParser::new(),
+        parser: AnswerParser::new(format),
     };
 
-    let make_text_event = |id: &str, created: u64, model: &str, st: &mut OpenAiState, text: String| {
-        let mut delta = json!({ "content": text });
+    let make_text_event = |id: &str, created: u64, model: &str, st: &mut OpenAiState, field: &str, text: String| {
+        let mut delta = json!({ field: text });
         if !st.sent_role {
             delta["role"] = json!("assistant");
             st.sent_role = true;
@@ -114,20 +105,12 @@ pub fn openai_chat_sse_with_tools(
                 match upstream.next().await {
                     Some(StreamChunk::Token { text_delta, .. }) => {
                         let mut out = Vec::new();
-                        if parse_tools {
-                            for ev in st.parser.push(&text_delta) {
-                                match ev {
-                                    StreamToolEvent::Text(t) if !t.is_empty() => {
-                                        out.push(make_text_event(&id, created, &model, &mut st, t));
-                                    }
-                                    StreamToolEvent::ToolCall(call) => {
-                                        out.push(make_tool_event(&id, created, &model, &mut st, call));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else if !text_delta.is_empty() || !st.sent_role {
-                            out.push(make_text_event(&id, created, &model, &mut st, text_delta));
+                        for ev in st.parser.push(&text_delta) {
+                            out.push(match ev {
+                                StreamToolEvent::Reasoning(t) => make_text_event(&id, created, &model, &mut st, "reasoning_content", t),
+                                StreamToolEvent::Text(t) => make_text_event(&id, created, &model, &mut st, "content", t),
+                                StreamToolEvent::ToolCall(call) => make_tool_event(&id, created, &model, &mut st, call),
+                            });
                         }
                         Some((futures::stream::iter(out), (upstream, st, false)))
                     }
@@ -137,18 +120,12 @@ pub fn openai_chat_sse_with_tools(
                         completion_tokens,
                     }) => {
                         let mut out = Vec::new();
-                        if parse_tools {
-                            for ev in st.parser.finish() {
-                                match ev {
-                                    StreamToolEvent::Text(t) if !t.is_empty() => {
-                                        out.push(make_text_event(&id, created, &model, &mut st, t));
-                                    }
-                                    StreamToolEvent::ToolCall(call) => {
-                                        out.push(make_tool_event(&id, created, &model, &mut st, call));
-                                    }
-                                    _ => {}
-                                }
-                            }
+                        for ev in st.parser.finish() {
+                            out.push(match ev {
+                                StreamToolEvent::Reasoning(t) => make_text_event(&id, created, &model, &mut st, "reasoning_content", t),
+                                StreamToolEvent::Text(t) => make_text_event(&id, created, &model, &mut st, "content", t),
+                                StreamToolEvent::ToolCall(call) => make_tool_event(&id, created, &model, &mut st, call),
+                            });
                         }
                         let effective_finish = if st.tool_index > 0 {
                             "tool_calls".to_string()
@@ -207,81 +184,77 @@ pub fn openai_chat_sse_with_tools(
     Sse::new(body).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-/// Wrap a `StreamChunk` stream into Anthropic Messages SSE events (plain text mode).
-pub fn anthropic_messages_sse(
-    model: String,
-    upstream: impl Stream<Item = StreamChunk> + Send + 'static,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    anthropic_messages_sse_with_tools(model, upstream, false)
-}
-
 /// Wrap a `StreamChunk` stream into Anthropic Messages SSE events with
-/// streaming `tool_use` content blocks when `parse_tools` is true.
+/// streaming `thinking` and `tool_use` content blocks.
 ///
 /// Emits the canonical Anthropic sequence:
 ///   message_start -> (content_block_start -> content_block_delta* -> content_block_stop)+
 ///   -> message_delta -> message_stop
-pub fn anthropic_messages_sse_with_tools(
+pub fn anthropic_messages_sse(
     model: String,
     upstream: impl Stream<Item = StreamChunk> + Send + 'static,
-    parse_tools: bool,
+    format: AnswerFormat,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let msg_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
 
-    struct AnthroState {
-        next_block_index: usize,
-        open_text_block: Option<usize>,
-        saw_tool_use: bool,
-        parser: StreamingToolParser,
+    #[derive(Clone, Copy, PartialEq)]
+    enum TextBlock {
+        Thinking,
+        Text,
     }
 
-    let push_text = |st: &mut AnthroState, out: &mut Vec<Event>, text: String| {
+    struct AnthroState {
+        next_block_index: usize,
+        open_text_block: Option<(usize, TextBlock)>,
+        saw_tool_use: bool,
+        parser: AnswerParser,
+    }
+
+    let close_text_if_open = |st: &mut AnthroState, out: &mut Vec<Event>| {
+        if let Some((idx, _)) = st.open_text_block.take() {
+            out.push(anthropic_event(
+                "content_block_stop",
+                json!({ "type": "content_block_stop", "index": idx }),
+            ));
+        }
+    };
+
+    let push_text = move |st: &mut AnthroState, out: &mut Vec<Event>, kind: TextBlock, text: String| {
         if text.is_empty() {
             return;
         }
+        let (block, delta) = match kind {
+            TextBlock::Thinking => (
+                json!({ "type": "thinking", "thinking": "", "signature": "" }),
+                json!({ "type": "thinking_delta", "thinking": text }),
+            ),
+            TextBlock::Text => (
+                json!({ "type": "text", "text": "" }),
+                json!({ "type": "text_delta", "text": text }),
+            ),
+        };
         let idx = match st.open_text_block {
-            Some(idx) => idx,
-            None => {
+            Some((idx, open)) if open == kind => idx,
+            _ => {
+                close_text_if_open(st, out);
                 let idx = st.next_block_index;
                 st.next_block_index += 1;
-                st.open_text_block = Some(idx);
+                st.open_text_block = Some((idx, kind));
                 out.push(anthropic_event(
                     "content_block_start",
-                    json!({
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": { "type": "text", "text": "" },
-                    }),
+                    json!({ "type": "content_block_start", "index": idx, "content_block": block }),
                 ));
                 idx
             }
         };
         out.push(anthropic_event(
             "content_block_delta",
-            json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": { "type": "text_delta", "text": text },
-            }),
+            json!({ "type": "content_block_delta", "index": idx, "delta": delta }),
         ));
     };
 
-    let close_text_if_open = |st: &mut AnthroState, out: &mut Vec<Event>| {
-        if let Some(idx) = st.open_text_block.take() {
-            out.push(anthropic_event(
-                "content_block_stop",
-                json!({ "type": "content_block_stop", "index": idx }),
-            ));
-        }
-    };
-
     let push_tool = move |st: &mut AnthroState, out: &mut Vec<Event>, call: ParsedCall| {
-        if let Some(idx) = st.open_text_block.take() {
-            out.push(anthropic_event(
-                "content_block_stop",
-                json!({ "type": "content_block_stop", "index": idx }),
-            ));
-        }
+        close_text_if_open(st, out);
         let idx = st.next_block_index;
         st.next_block_index += 1;
         st.saw_tool_use = true;
@@ -337,7 +310,7 @@ pub fn anthropic_messages_sse_with_tools(
         next_block_index: 0,
         open_text_block: None,
         saw_tool_use: false,
-        parser: StreamingToolParser::new(),
+        parser: AnswerParser::new(format),
     };
 
     let body = futures::stream::unfold(
@@ -349,15 +322,12 @@ pub fn anthropic_messages_sse_with_tools(
             match upstream.next().await {
                 Some(StreamChunk::Token { text_delta, .. }) => {
                     let mut out = Vec::new();
-                    if parse_tools {
-                        for ev in st.parser.push(&text_delta) {
-                            match ev {
-                                StreamToolEvent::Text(t) => push_text(&mut st, &mut out, t),
-                                StreamToolEvent::ToolCall(call) => push_tool(&mut st, &mut out, call),
-                            }
+                    for ev in st.parser.push(&text_delta) {
+                        match ev {
+                            StreamToolEvent::Reasoning(t) => push_text(&mut st, &mut out, TextBlock::Thinking, t),
+                            StreamToolEvent::Text(t) => push_text(&mut st, &mut out, TextBlock::Text, t),
+                            StreamToolEvent::ToolCall(call) => push_tool(&mut st, &mut out, call),
                         }
-                    } else {
-                        push_text(&mut st, &mut out, text_delta);
                     }
                     Some((futures::stream::iter(out), (upstream, st, false)))
                 }
@@ -367,12 +337,11 @@ pub fn anthropic_messages_sse_with_tools(
                     completion_tokens,
                 }) => {
                     let mut out = Vec::new();
-                    if parse_tools {
-                        for ev in st.parser.finish() {
-                            match ev {
-                                StreamToolEvent::Text(t) => push_text(&mut st, &mut out, t),
-                                StreamToolEvent::ToolCall(call) => push_tool(&mut st, &mut out, call),
-                            }
+                    for ev in st.parser.finish() {
+                        match ev {
+                            StreamToolEvent::Reasoning(t) => push_text(&mut st, &mut out, TextBlock::Thinking, t),
+                            StreamToolEvent::Text(t) => push_text(&mut st, &mut out, TextBlock::Text, t),
+                            StreamToolEvent::ToolCall(call) => push_tool(&mut st, &mut out, call),
                         }
                     }
                     close_text_if_open(&mut st, &mut out);
@@ -468,7 +437,7 @@ mod tests {
                 completion_tokens: 18,
             },
         ];
-        let sse = openai_chat_sse_with_tools("qwen3".into(), futures::stream::iter(chunks), true);
+        let sse = openai_chat_sse("qwen3".into(), futures::stream::iter(chunks), AnswerFormat { starts_in_reasoning: false, tools: Some(Default::default()) });
         let body = sse_body_string(sse.into_response()).await;
 
         assert!(body.contains("\"content\":\"Let me check. \""));
@@ -489,7 +458,7 @@ mod tests {
                 completion_tokens: 25,
             },
         ];
-        let sse = anthropic_messages_sse_with_tools("qwen3".into(), futures::stream::iter(chunks), true);
+        let sse = anthropic_messages_sse("qwen3".into(), futures::stream::iter(chunks), AnswerFormat { starts_in_reasoning: false, tools: Some(Default::default()) });
         let body = sse_body_string(sse.into_response()).await;
 
         assert!(body.contains("event: message_start"));

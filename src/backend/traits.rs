@@ -137,6 +137,12 @@ pub trait InferenceBackend: Send + Sync {
     /// Generate embeddings
     async fn embed(&self, handle: &ModelHandle, text: &str) -> anyhow::Result<Vec<f32>>;
 
+    /// True when the prompt of this model already opens the reasoning block, so the
+    /// generated text starts with reasoning and closes it with `</think>`.
+    fn answers_start_in_reasoning(&self, _handle: &ModelHandle) -> bool {
+        false
+    }
+
     /// Backend name
     fn backend_name(&self) -> &str;
 

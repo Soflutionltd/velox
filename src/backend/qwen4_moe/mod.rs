@@ -6,5 +6,6 @@
 //! layers, and 40x 256-expert Top-8 MoE layers via `gather_qmm`.
 
 pub mod config;
+mod exact;
 pub mod model;
 pub mod tokenizer;

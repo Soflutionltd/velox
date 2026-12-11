@@ -49,10 +49,7 @@ pub struct Qwen4TextConfig {
     pub linear_num_value_heads: usize,
     pub linear_value_head_dim: usize,
     pub output_gate_type: String,
-    pub num_experts: usize,
     pub num_experts_per_tok: usize,
-    pub moe_intermediate_size: usize,
-    pub shared_expert_intermediate_size: usize,
     pub ple_layer_ids: Vec<usize>,
     pub ple_embed_dim: usize,
     pub ple_conv_kernel_size: usize,
@@ -153,10 +150,7 @@ impl Qwen4Config {
                 .and_then(|v| v.as_str())
                 .unwrap_or("sigmoid")
                 .to_string(),
-            num_experts: get_usize("num_experts", 256),
             num_experts_per_tok: get_usize("num_experts_per_tok", 8),
-            moe_intermediate_size: get_usize("moe_intermediate_size", 512),
-            shared_expert_intermediate_size: get_usize("shared_expert_intermediate_size", 512),
             ple_layer_ids,
             ple_embed_dim: get_usize("ple_embed_dim", 2048),
             ple_conv_kernel_size: get_usize("ple_conv_kernel_size", 4),
