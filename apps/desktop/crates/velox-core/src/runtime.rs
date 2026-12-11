@@ -537,6 +537,7 @@ impl RuntimeManager {
             .arg("--port")
             .arg(self.port.to_string())
             .args(["--idle-unload-minutes", VELOX_IDLE_UNLOAD_MINUTES])
+            .args(["--max-model-memory", &velox_model_memory(crate::setup::system_ram_gb())])
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         bind_runner_lifetime(&mut command);
@@ -629,6 +630,12 @@ pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
 const VELOX_CONTEXT_SIZE: u32 = 32_768;
 /// The model uses over 30 GB: it leaves memory when nobody talks to it.
 const VELOX_IDLE_UNLOAD_MINUTES: &str = "15";
+
+/// Memory the engine may give to its models: half of the Mac, so choosing another large
+/// model frees the previous one instead of keeping both and leaving the Mac short.
+fn velox_model_memory(ram_gb: u64) -> String {
+    format!("{}GB", (ram_gb / 2).max(1))
+}
 
 const LLAMA_IDLE_SLEEP_SECONDS: &str = "900";
 
@@ -1465,6 +1472,13 @@ mod runner_check_tests {
 
     const FEDORA: &str = "NAME=\"Fedora Linux\"\nID=fedora\nVERSION_ID=45\n";
     const UBUNTU: &str = "ID=ubuntu\nID_LIKE=debian\n";
+
+    #[test]
+    fn two_large_models_never_share_the_engine() {
+        // Two 35 GB models on a 96 GB Mac: the second one evicts the first.
+        assert_eq!(velox_model_memory(96), "48GB");
+        assert_eq!(velox_model_memory(1), "1GB");
+    }
 
     #[test]
     fn fedora_openssl3_gap_names_the_compat_package() {
