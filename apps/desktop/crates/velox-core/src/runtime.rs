@@ -597,6 +597,9 @@ pub fn find_llama_server(explicit: Option<&str>) -> Option<PathBuf> {
             return Some(pb);
         }
     }
+    if let Some(bundled) = bundled_engine("llama-server") {
+        return Some(bundled);
+    }
     if let Ok(path_var) = std::env::var("PATH") {
         let bin_name = if cfg!(target_os = "windows") {
             "llama-server.exe"
@@ -641,11 +644,11 @@ fn sleeps_when_idle(bin: &Path) -> bool {
         .is_ok_and(|help| String::from_utf8_lossy(&help.stdout).contains("--sleep-idle-seconds"))
 }
 
-/// The engine shipped inside `Velox.app`.
-fn bundled_velox_bin() -> Option<PathBuf> {
+/// An engine shipped inside `Velox.app`: `velox` for MLX models, `llama-server` for GGUF files.
+fn bundled_engine(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let contents = exe.parent()?.parent()?;
-    Some(contents.join("Resources/engine/velox")).filter(|path| path.is_file())
+    Some(contents.join("Resources/engine").join(name)).filter(|path| path.is_file())
 }
 
 /// Folder of the models when Settings name none: Velox's own, else the one oMLX filled.
@@ -678,7 +681,7 @@ pub fn find_velox_bin(explicit: Option<&str>) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    if let Some(path) = bundled_velox_bin() {
+    if let Some(path) = bundled_engine("velox") {
         return Some(path);
     }
     let name = if cfg!(target_os = "windows") {
@@ -1432,7 +1435,7 @@ pub fn friendly_runner_exit_message(details: &str, os_release: &str) -> String {
         return "This computer doesn't have enough free memory to load this model. Try a lighter model in Models."
             .to_string();
     }
-    if lower.contains("unknown model architecture") {
+    if lower.contains("unknown model architecture") || lower.contains("unknown pre-tokenizer type") {
         return "This model uses an architecture that your current engine doesn't support yet. Update the engine or pick a different model."
             .to_string();
     }
@@ -1509,6 +1512,11 @@ mod runner_check_tests {
             "{bad_file}"
         );
 
+        let too_recent = friendly_runner_exit_message(
+            "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\nfailed to load model",
+            FEDORA,
+        );
+        assert!(too_recent.contains("Update the engine"), "{too_recent}");
         let generic = friendly_runner_exit_message("exit status 1", FEDORA);
         assert!(
             !generic.contains("exit status") && !generic.contains("llama-server"),

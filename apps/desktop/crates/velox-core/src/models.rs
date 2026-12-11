@@ -891,6 +891,24 @@ fn is_single_model_gguf(rfilename: &str) -> bool {
         && !lower.contains("imatrix")
 }
 
+/// A model file on this computer: a whole model, or the first part of one cut in several files,
+/// which is the one to open. Projectors, calibration data and adapters are not models.
+fn is_local_model_gguf(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        && !["mmproj", "imatrix", "lora"].iter().any(|part| lower.contains(part))
+        && (!lower.contains("-of-0") || lower.contains("-00001-of-"))
+}
+
+/// Name shown for a GGUF file, without its extension and the number of its part.
+pub fn gguf_model_name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    match stem.find("-00001-of-") {
+        Some(part) => stem[..part].to_string(),
+        None => stem.into_owned(),
+    }
+}
+
 fn quant_preference_rank(rfilename: &str) -> u8 {
     let upper = rfilename.to_ascii_uppercase();
     if upper.contains("Q4_K_M") {
@@ -1109,7 +1127,7 @@ pub fn scan_local_ggufs_in_dir(dir: &Path, max_depth: usize) -> Vec<PathBuf> {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
-                if is_single_model_gguf(name) && validate_gguf_file(&path, None).is_ok() {
+                if is_local_model_gguf(name) && validate_gguf_file(&path, None).is_ok() {
                     out.push(path);
                 }
             }
@@ -1135,6 +1153,16 @@ pub fn default_user_models_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_model_is_listed_once_under_its_own_name() {
+        assert!(is_local_model_gguf("Big-Q4_K_M-00001-of-00002.gguf"));
+        assert!(!is_local_model_gguf("Big-Q4_K_M-00002-of-00002.gguf"));
+        assert!(!is_local_model_gguf("mmproj-Big-F16.gguf"));
+        assert!(!is_local_model_gguf("Big-Repair-LoRA.gguf"));
+        assert_eq!(gguf_model_name(Path::new("/m/Big-Q4_K_M-00001-of-00002.gguf")), "Big-Q4_K_M");
+        assert_eq!(gguf_model_name(Path::new("/m/Small-Q8_0.gguf")), "Small-Q8_0");
+    }
 
     #[test]
     fn parses_huggingface_blob_and_resolve_urls() {

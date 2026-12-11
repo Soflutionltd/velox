@@ -22,7 +22,7 @@ use velox_core::mcp::{
     load_workspace_mcp_config, save_global_mcp_config, save_workspace_mcp_config, McpScope,
     McpServerConfig, McpServerStatus,
 };
-use velox_core::models::scan_local_ggufs_in_dir;
+use velox_core::models::{gguf_model_name, scan_local_ggufs_in_dir};
 use velox_core::preset::AppPreset;
 use velox_core::projects::{self, Project, ProjectInfo};
 use velox_core::remote::{load_external_api_key, save_external_api_key, validate_external_connect, validate_external_key_transport};
@@ -300,7 +300,7 @@ fn wanted_model(mode: Option<EngineMode>, cfg: &DesktopConfig, active: Option<&s
     if mode == Some(EngineMode::LlamaServer) {
         let file = || {
             let path = resolve_gguf(Path::new(cfg.llama_model_path.as_deref()?)).ok()?;
-            Some(path.file_stem()?.to_string_lossy().into_owned())
+            Some(gguf_model_name(&path))
         };
         return active.map(str::to_string).or_else(file).unwrap_or_default();
     }
@@ -315,17 +315,82 @@ fn wanted_model(mode: Option<EngineMode>, cfg: &DesktopConfig, active: Option<&s
         .to_string()
 }
 
+fn velox_model_dir(cfg: &DesktopConfig) -> PathBuf {
+    cfg.velox_model_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_velox_model_dir)
+}
+
+/// GGUF files this app can open: those of `~/.velox/gguf`, of the model folder, and the one
+/// named in Settings.
+fn local_ggufs(cfg: &DesktopConfig) -> Vec<PathBuf> {
+    if find_llama_server(cfg.llama_server_path.as_deref()).is_none() {
+        return Vec::new();
+    }
+    let own = dirs::home_dir().map(|home| home.join(".velox/gguf"));
+    let mut files: Vec<PathBuf> = own
+        .into_iter()
+        .chain([velox_model_dir(cfg)])
+        .flat_map(|dir| scan_local_ggufs_in_dir(&dir, 3))
+        .collect();
+    let named = cfg.llama_model_path.as_deref().map(Path::new);
+    files.extend(named.and_then(|path| resolve_gguf(path).ok()));
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Folders holding an MLX model, named as the Velox engine names them.
+fn local_mlx_models(cfg: &DesktopConfig) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(velox_model_dir(cfg)) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().join("config.json").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn runs_local_engine(mode: Option<EngineMode>) -> bool {
+    matches!(mode, Some(EngineMode::VeloxNative | EngineMode::LlamaServer))
+}
+
+/// Keeps the chosen model. On this computer the format of the model decides of the engine.
 fn pick_model(cfg: &mut DesktopConfig, model: &str) {
     let Some(model) = nonempty(model) else { return };
-    // Its model is the GGUF file chosen in Settings.
-    if cfg.engine_mode == EngineMode::LlamaServer.as_config() {
+    let mode = chosen_mode(cfg);
+    if mode == Some(EngineMode::External) {
+        cfg.external_model_name = Some(model);
         return;
     }
-    if cfg.engine_mode == EngineMode::External.as_config() {
-        cfg.external_model_name = Some(model);
-    } else {
-        cfg.selected_model_id = model;
+    if runs_local_engine(mode) {
+        let gguf = local_ggufs(cfg)
+            .into_iter()
+            .find(|path| gguf_model_name(path) == model);
+        if let Some(path) = gguf {
+            cfg.engine_mode = EngineMode::LlamaServer.as_config().into();
+            cfg.llama_model_path = Some(path.to_string_lossy().into_owned());
+            return;
+        }
     }
+    if mode == Some(EngineMode::LlamaServer) {
+        if !local_mlx_models(cfg).contains(&model) {
+            return;
+        }
+        cfg.engine_mode = EngineMode::VeloxNative.as_config().into();
+    }
+    cfg.selected_model_id = model;
+}
+
+/// What forces the local engine to start again when it changes.
+fn engine_choice(cfg: &DesktopConfig) -> (Option<EngineMode>, Option<String>) {
+    let mode = chosen_mode(cfg);
+    let file = (mode == Some(EngineMode::LlamaServer)).then(|| cfg.llama_model_path.clone());
+    (mode, file.flatten())
 }
 
 fn model_on_server(preferred: &str, available: &[String]) -> String {
@@ -371,7 +436,7 @@ async fn engine_view(state: &AppState) -> EngineView {
             .and_then(|url| load_external_api_key(&state.data_dir, url)),
         _ => None,
     };
-    let models = if reachable {
+    let mut models = if reachable {
         probe_openai_models_with_auth(&base, key.as_deref())
             .await
             .unwrap_or_default()
@@ -384,6 +449,12 @@ async fn engine_view(state: &AppState) -> EngineView {
     } else {
         model_on_server(&preferred, &models)
     };
+    if runs_local_engine(mode) {
+        if mode == Some(EngineMode::LlamaServer) {
+            models = local_mlx_models(&cfg);
+        }
+        models.extend(local_ggufs(&cfg).iter().map(|path| gguf_model_name(path)));
+    }
     EngineView {
         mode: mode.map(|m| m.as_config().to_string()).unwrap_or_else(|| "none".into()),
         label: mode.map(|m| m.label().to_string()).unwrap_or_else(|| "Aucun".into()),
@@ -1050,9 +1121,8 @@ pub async fn save_engine(state: State<'_, AppState>, form: EngineForm) -> Result
     let mode_changed;
     {
         let mut cfg = state.config.lock().await;
-        let previous = chosen_mode(&cfg);
+        let previous = engine_choice(&cfg);
         cfg.engine_mode = form.mode;
-        mode_changed = chosen_mode(&cfg) != previous;
         cfg.velox_bin = nonempty(&form.velox_bin);
         cfg.velox_model_dir = nonempty(&form.velox_model_dir);
         if form.velox_port > 0 {
@@ -1066,9 +1136,10 @@ pub async fn save_engine(state: State<'_, AppState>, form: EngineForm) -> Result
         cfg.external_base_url = nonempty(&form.external_url).map(|url| url.trim_end_matches('/').to_string());
         cfg.context_window = form.context_window;
         // The field still names the model of the engine that was active before the change.
-        if !mode_changed {
+        if engine_choice(&cfg) == previous {
             pick_model(&mut cfg, &form.selected_model_id);
         }
+        mode_changed = engine_choice(&cfg) != previous;
         save_config(&state.config_dir, &cfg).map_err(e)?;
     }
     {
@@ -1099,11 +1170,7 @@ pub async fn start_engine(state: State<'_, AppState>) -> Result<Bootstrap, Strin
 /// model at the first question, llama-server as it starts.
 async fn ensure_engine_running(state: &AppState) -> Result<(), String> {
     let cfg = state.config.lock().await.clone();
-    let ours = matches!(
-        chosen_mode(&cfg),
-        Some(EngineMode::VeloxNative | EngineMode::LlamaServer)
-    );
-    if !ours || state.engine.lock().await.runtime.is_managed() {
+    if !runs_local_engine(chosen_mode(&cfg)) || state.engine.lock().await.runtime.is_managed() {
         return Ok(());
     }
     launch_engine(state).await
@@ -1212,11 +1279,7 @@ async fn launch_engine(state: &AppState) -> Result<(), String> {
             EngineMode::VeloxNative => {
                 let bin = find_velox_bin(cfg.velox_bin.as_deref())
                     .ok_or_else(|| "Binaire Velox introuvable. Renseigne VELOX_BIN ou le chemin.".to_string())?;
-                let dir = cfg
-                    .velox_model_dir
-                    .clone()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(default_velox_model_dir);
+                let dir = velox_model_dir(&cfg);
                 // Without any model the engine would download one before it answers.
                 if !has_model_folder(&dir) {
                     return Err(format!("Aucun modèle dans {}. Choisis un autre dossier de modèles.", dir.display()));
@@ -1239,11 +1302,7 @@ async fn launch_engine(state: &AppState) -> Result<(), String> {
                     .ok_or_else(|| "Indique un fichier ou un dossier GGUF pour llama-server.".to_string())?;
                 let model_file = resolve_gguf(Path::new(&model_path))?;
                 let ctx = if cfg.context_window > 0 { cfg.context_window } else { LLAMA_CONTEXT_SIZE };
-                let id = model_file
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("llama")
-                    .to_string();
+                let id = gguf_model_name(&model_file);
                 let offload = Vec::new();
                 let launch = ModelLaunch {
                     model_id: &id,
@@ -1624,14 +1683,21 @@ pub async fn save_general(
     state: State<'_, AppState>,
     form: GeneralForm,
 ) -> Result<Bootstrap, String> {
+    let engine_changed;
     {
         let mut cfg = state.config.lock().await;
+        let mut wanted = cfg.clone();
+        pick_model(&mut wanted, &form.selected_model_id);
+        engine_changed = engine_choice(&wanted) != engine_choice(&cfg);
+        if engine_changed && state.busy.load(Ordering::SeqCst) {
+            return Err("Attends la fin de la réponse avant de changer de modèle.".into());
+        }
+        *cfg = wanted;
         cfg.theme = if form.theme == "light" { "light".into() } else { "dark".into() };
         cfg.language = if form.language == "en" { "en".into() } else { "fr".into() };
         cfg.personal_context = form.memory;
         cfg.run_in_background = form.autostart;
         cfg.context_window = form.context_window;
-        pick_model(&mut cfg, &form.selected_model_id);
         if let Some(default_on) = form.web_search_default {
             cfg.web_search_default = default_on;
         }
@@ -1658,6 +1724,16 @@ pub async fn save_general(
     let result = if form.autostart { auto.enable() } else { auto.disable() };
     if let Err(error) = result {
         eprintln!("autostart: {error}");
+    }
+    if engine_changed {
+        {
+            let mut engine = state.engine.lock().await;
+            engine.runtime.stop().await;
+            engine.mode = None;
+        }
+        if chosen_mode(&*state.config.lock().await) == Some(EngineMode::VeloxNative) {
+            ensure_engine_running(&state).await?;
+        }
     }
     Ok(snapshot(&state, None).await)
 }
