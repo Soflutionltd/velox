@@ -70,8 +70,7 @@ const dict = {
     directEdits: "Modifs directes",
     directEditsOn: "Velox modifie vos fichiers sans attendre votre validation",
     directEditsOff: "Velox vous montre chaque modification, vous acceptez ou refusez",
-    thinking: "Réflexion en cours…",
-    loadingModel: "Velox réfléchit… La première question charge le modèle, comptez une dizaine de secondes.",
+    waiting: "Réponse en cours",
     newTitle: "Nouveau titre",
     projectName: "Nom du projet",
     projectInstructions: "Instructions (facultatif)",
@@ -125,8 +124,7 @@ const dict = {
     directEdits: "Direct edits",
     directEditsOn: "Velox changes your files without waiting for your review",
     directEditsOff: "Velox shows you each change, you accept or reject it",
-    thinking: "Thinking…",
-    loadingModel: "Velox is thinking… The first question loads the model, allow about ten seconds.",
+    waiting: "Answer on its way",
     newTitle: "New title",
     projectName: "Project name",
     projectInstructions: "Instructions (optional)",
@@ -232,11 +230,6 @@ function applyTheme() {
 /** llama-server only starts with the first question: until then it is at rest, not offline. */
 function engineReady(engine) {
   return engine.reachable || (engine.mode === "llama" && Boolean(engine.model) && !engine.error);
-}
-
-function waitingText(labels) {
-  const firstQuestion = (state.session?.messages.length ?? 0) <= 1;
-  return ["velox", "llama"].includes(state.boot.engine.mode) && firstQuestion ? labels.loadingModel : labels.thinking;
 }
 
 function activeModels(engine) {
@@ -505,7 +498,9 @@ function messageNode(message, labels, live = false) {
   }
   const body = document.createElement("div");
   body.className = "msg-body";
-  body.innerHTML = renderMarkdown(message.content || (live && !message.thinking ? waitingText(labels) : ""));
+  body.innerHTML = message.content || !live || message.thinking
+    ? renderMarkdown(message.content || "")
+    : `<span class="waiting-dots" role="status" aria-label="${esc(labels.waiting)}"><span></span><span></span><span></span></span>`;
   node.append(body);
 
   for (const tool of message.tool_calls || []) {
