@@ -383,6 +383,9 @@ where
     let mut last_step_context_tokens = 0u64;
     let mut total_thinking = String::new();
     let mut final_content = String::new();
+    // Everything the model says out loud across the whole turn, in order, so a
+    // stop or a tool-failure halt never throws away words it already wrote.
+    let mut total_content = String::new();
     let turn_start = Instant::now();
 
     let tool_schema_tokens = if tool_schemas.is_empty() {
@@ -457,10 +460,14 @@ where
             parse_tool_calls_from_text(&clean_content)
         };
 
-        if params.cancel.is_cancelled() {
-            if !visible_text.trim().is_empty() {
-                final_content = visible_text;
+        if !visible_text.trim().is_empty() {
+            if !total_content.is_empty() {
+                total_content.push_str("\n\n");
             }
+            total_content.push_str(visible_text.trim());
+        }
+
+        if params.cancel.is_cancelled() {
             stopped = true;
             break;
         }
@@ -580,9 +587,12 @@ where
             });
 
             if breaker.is_tripped() {
-                final_content =
-                    "Stopped after repeated tool failures. Check the tool output above."
-                        .to_string();
+                let note = "Stopped after repeated tool failures. Check the tool output above.";
+                final_content = if total_content.trim().is_empty() {
+                    note.to_string()
+                } else {
+                    format!("{}\n\n{note}", total_content.trim())
+                };
                 let secs = turn_start.elapsed().as_secs_f64().max(0.01);
                 let tps = total_completion_tokens as f64 / secs;
                 let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
@@ -658,7 +668,11 @@ where
                     total_thinking.push_str(&step_thinking);
                 }
                 if !clean_content.trim().is_empty() {
-                    final_content = clean_content;
+                    final_content = clean_content.clone();
+                    if !total_content.is_empty() {
+                        total_content.push_str("\n\n");
+                    }
+                    total_content.push_str(clean_content.trim());
                 }
             }
         }
@@ -667,6 +681,15 @@ where
     if final_content.trim().is_empty() && !stopped {
         final_content = "I reached the step limit for this turn. The tool results and any proposed edits are available above; tell me which step to continue.".into();
     }
+    // Keep the whole spoken turn when the model narrated across tool calls;
+    // otherwise the single final answer.
+    let final_content = if total_content.trim().is_empty() {
+        final_content
+    } else if total_content.contains(final_content.trim()) || final_content.trim().is_empty() {
+        total_content.trim().to_string()
+    } else {
+        format!("{}\n\n{}", total_content.trim(), final_content.trim())
+    };
     let secs = turn_start.elapsed().as_secs_f64().max(0.01);
     let tps = total_completion_tokens as f64 / secs;
     let thinking = (!total_thinking.is_empty()).then_some(total_thinking);
