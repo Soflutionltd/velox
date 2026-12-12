@@ -86,18 +86,6 @@ pub(super) fn open(path: &Path) -> Result<GgufFile> {
 /// `(token bytes, is ordinary text)` of each id, undoing the GPT-2 byte-to-character table.
 pub(super) fn vocabulary(file: &GgufFile) -> Result<Vec<(Vec<u8>, bool)>> {
     const ORDINARY: i64 = 1;
-    let printable = |byte: u8| matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
-    let mut bytes: HashMap<char, u8> = HashMap::with_capacity(256);
-    let mut shifted = 256u32;
-    for byte in 0..=u8::MAX {
-        let character = if printable(byte) {
-            char::from(byte)
-        } else {
-            shifted += 1;
-            char::from_u32(shifted - 1).ok_or_else(|| anyhow!("invalid byte table"))?
-        };
-        bytes.insert(character, byte);
-    }
     let tokens = file.list("tokenizer.ggml.tokens")?;
     let types = file.ints("tokenizer.ggml.token_type")?;
     ensure!(tokens.len() == types.len(), "the GGUF vocabulary is incomplete");
@@ -111,10 +99,7 @@ pub(super) fn vocabulary(file: &GgufFile) -> Result<Vec<(Vec<u8>, bool)>> {
             if kind != ORDINARY {
                 return Ok((text.clone().into_bytes(), false));
             }
-            let token = text
-                .chars()
-                .map(|character| bytes.get(&character).copied())
-                .collect::<Option<Vec<u8>>>()
+            let token = super::tokenizer::byte_level_bytes(text)
                 .ok_or_else(|| anyhow!("unexpected character in GGUF token `{text}`"))?;
             Ok((token, true))
         })

@@ -54,6 +54,27 @@ fn split_reasoning(content: &str) -> (&str, &str) {
     }
 }
 
+/// Bytes of a byte-level BPE token: GPT-2 writes each byte as one printable character.
+pub(super) fn byte_level_bytes(token: &str) -> Option<Vec<u8>> {
+    static TABLE: std::sync::OnceLock<HashMap<char, u8>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let printable = |byte: u8| matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+        let mut shifted = 256u32;
+        (0..=u8::MAX)
+            .map(|byte| {
+                if printable(byte) {
+                    (char::from(byte), byte)
+                } else {
+                    shifted += 1;
+                    // 256 + at most 68 stays far below the surrogate range.
+                    (char::from_u32(shifted - 1).expect("below the surrogate range"), byte)
+                }
+            })
+            .collect()
+    });
+    token.chars().map(|character| table.get(&character).copied()).collect()
+}
+
 impl Qwen4Tokenizer {
     /// Tokenizer of a checkpoint folder or of a GGUF file.
     pub fn from_path(path: &Path) -> Result<Self> {
@@ -80,6 +101,10 @@ impl Qwen4Tokenizer {
 
     pub fn from_dir(model_dir: &Path) -> Result<Self> {
         let tiktoken_path = model_dir.join("tiktoken.model");
+        // MLX conversions often ship the Hugging Face file alone.
+        if !tiktoken_path.is_file() && model_dir.join("tokenizer.json").is_file() {
+            return Self::from_tokenizer_json(model_dir);
+        }
         let raw = std::fs::read_to_string(&tiktoken_path)
             .with_context(|| format!("read {:?}", tiktoken_path))?;
 
@@ -120,6 +145,49 @@ impl Qwen4Tokenizer {
         }
 
         Self::from_vocabulary(encoder, known_specials, total_vocab)
+    }
+
+    /// Reads the byte-level BPE of `tokenizer.json`. Its ids are the ranks of `tiktoken.model`:
+    /// Qwen numbers each merged token after the pair it comes from.
+    fn from_tokenizer_json(model_dir: &Path) -> Result<Self> {
+        let path = model_dir.join("tokenizer.json");
+        let text = std::fs::read_to_string(&path).with_context(|| format!("read {path:?}"))?;
+        let file: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parse {path:?}"))?;
+        let model = &file["model"];
+        anyhow::ensure!(
+            model["type"] == "BPE",
+            "{path:?} holds a `{}` tokenizer, not the BPE of Qwen4",
+            model["type"]
+        );
+        let vocab = model["vocab"]
+            .as_object()
+            .with_context(|| format!("{path:?} has no vocabulary"))?;
+        let mut encoder = HashMap::with_capacity(vocab.len());
+        for (token, id) in vocab {
+            let id = id
+                .as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .with_context(|| format!("token `{token}` has no id"))?;
+            let bytes = byte_level_bytes(token)
+                .with_context(|| format!("unexpected character in token `{token}`"))?;
+            encoder.insert(bytes, id);
+        }
+        anyhow::ensure!(
+            encoder.values().all(|&id| (id as usize) < encoder.len()),
+            "the vocabulary of {path:?} has gaps"
+        );
+        let mut specials = HashMap::new();
+        for added in file["added_tokens"].as_array().into_iter().flatten() {
+            let id = added["id"].as_u64().and_then(|id| u32::try_from(id).ok());
+            let content = added["content"].as_str();
+            if let (Some(id), Some(content)) = (id, content) {
+                specials.insert(id, content.to_owned());
+            }
+        }
+        let last = specials.keys().max().map_or(0, |&id| id as usize + 1);
+        let total = (encoder.len() + 276).max(last);
+        Self::from_vocabulary(encoder, specials, total)
     }
 
     /// `encoder` holds the ordinary tokens, whose ids come first; every later id is a control
@@ -439,7 +507,43 @@ impl StreamingByteDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::split_reasoning;
+    use super::*;
+
+    #[test]
+    fn byte_level_tokens_give_back_their_bytes() {
+        assert_eq!(byte_level_bytes("ĠBonjour"), Some(b" Bonjour".to_vec()));
+        assert_eq!(byte_level_bytes("Ċ"), Some(b"\n".to_vec()));
+        assert_eq!(byte_level_bytes("Ã©"), Some("é".as_bytes().to_vec()));
+        assert_eq!(byte_level_bytes("€"), None);
+    }
+
+    #[test]
+    fn a_tokenizer_json_alone_is_enough() {
+        let dir = std::env::temp_dir().join(format!("velox-tokenizer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = serde_json::json!({
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2, "Ġ": 3}, "merges": ["a b"]},
+            "added_tokens": [{"id": 4, "content": "<|endoftext|>"}, {"id": 5, "content": "<|im_start|>"}]
+        });
+        std::fs::write(dir.join("tokenizer.json"), file.to_string()).unwrap();
+        let tokenizer = Qwen4Tokenizer::from_dir(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(tokenizer.encode_ordinary("ab ab"), [2, 3, 2]);
+        assert_eq!(tokenizer.special_id("<|im_start|>"), Some(5));
+        assert_eq!(tokenizer.token_bytes(3), b" ");
+    }
+
+    /// A folder holding both files: `VELOX_TEST_QWEN4_TOKENIZERS=<dir>`.
+    #[test]
+    #[ignore = "needs a Qwen4 checkpoint with both tokenizer files"]
+    fn tokenizer_json_matches_tiktoken() {
+        let dir = std::path::PathBuf::from(std::env::var("VELOX_TEST_QWEN4_TOKENIZERS").unwrap());
+        let tiktoken = Qwen4Tokenizer::from_dir(&dir).unwrap();
+        let json = Qwen4Tokenizer::from_tokenizer_json(&dir).unwrap();
+        assert_eq!(tiktoken.encoder, json.encoder);
+        assert_eq!(tiktoken.decoder, json.decoder);
+        assert_eq!(tiktoken.special_tokens, json.special_tokens);
+    }
 
     #[test]
     fn past_answers_are_split_from_their_reasoning() {
