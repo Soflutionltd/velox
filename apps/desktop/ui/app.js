@@ -52,6 +52,16 @@ const dict = {
     toolFailed: "échec",
     dropHere: "Déposez vos fichiers pour les joindre",
     dropFailed: "Impossible de joindre",
+    mcpPasteTitle: "Coller une configuration",
+    mcpPasteHint: "Copiez le bloc JSON donné par la page du connecteur (GitHub, documentation) et collez-le ici. Un bloc peut contenir plusieurs serveurs.",
+    mcpPasteAdd: "Ajouter",
+    mcpImportTitle: "Reprendre depuis Claude et Cursor",
+    mcpImportHint: "Velox lit les connecteurs déjà réglés dans Claude, Claude Code et Cursor. Rien n'est copié avant que vous cochiez.",
+    mcpImportScan: "Chercher",
+    mcpImportRun: "Importer la sélection",
+    mcpImportNone: "Aucun connecteur trouvé dans Claude, Claude Code ni Cursor.",
+    mcpImportAlready: "déjà dans Velox",
+    mcpUnreadable: "Illisible",
     allowOnce: "Autoriser une fois",
     allowChat: "Autoriser pour ce chat",
     deny: "Refuser",
@@ -120,6 +130,16 @@ const dict = {
     toolFailed: "failed",
     dropHere: "Drop your files to attach them",
     dropFailed: "Could not attach",
+    mcpPasteTitle: "Paste a configuration",
+    mcpPasteHint: "Copy the JSON block given on the connector's page (GitHub, docs) and paste it here. One block can hold several servers.",
+    mcpPasteAdd: "Add",
+    mcpImportTitle: "Bring them over from Claude and Cursor",
+    mcpImportHint: "Velox reads the connectors already set up in Claude, Claude Code and Cursor. Nothing is copied until you tick it.",
+    mcpImportScan: "Look for them",
+    mcpImportRun: "Import selected",
+    mcpImportNone: "No connector found in Claude, Claude Code or Cursor.",
+    mcpImportAlready: "already in Velox",
+    mcpUnreadable: "Unreadable",
     allowOnce: "Allow once",
     allowChat: "Allow for this chat",
     deny: "Deny",
@@ -909,6 +929,81 @@ function mcpPanel(labels) {
     };
     frag.append(card);
   }
+
+  const workspacePath = state.session?.workspace_path || null;
+  const pasteCard = $(`<div class="card">
+    <span class="card-title">${esc(labels.mcpPasteTitle)}</span>
+    <p class="muted">${esc(labels.mcpPasteHint)}</p>
+    <textarea class="area-field" id="mcp-block" spellcheck="false" placeholder='{ "mcpServers": { "rocketwright": { "command": "npx", "args": ["-y", "rocketwright"] } } }'></textarea>
+    <div class="actions-row">
+      <select class="select-field" id="mcp-block-scope"><option value="global">Global</option><option value="workspace" ${workspacePath ? "" : "disabled"}>Dossier courant</option></select>
+      <button class="btn btn-primary" id="mcp-block-add">${esc(labels.mcpPasteAdd)}</button>
+    </div>
+    <p class="muted" id="mcp-block-status" role="status"></p>
+  </div>`);
+  pasteCard.querySelector("#mcp-block-add").onclick = async (event) => {
+    const button = event.currentTarget;
+    const status = pasteCard.querySelector("#mcp-block-status");
+    button.disabled = true;
+    try {
+      state.boot = await invoke("import_mcp_block", {
+        input: { text: pasteCard.querySelector("#mcp-block").value, scope: value("#mcp-block-scope"), workspacePath },
+      });
+      render();
+    } catch (error) {
+      status.textContent = String(error);
+      button.disabled = false;
+    }
+  };
+  frag.append(pasteCard);
+
+  const scan = state.mcpScan;
+  const importCard = $(`<div class="card">
+    <span class="card-title">${esc(labels.mcpImportTitle)}</span>
+    <p class="muted">${esc(labels.mcpImportHint)}</p>
+    ${scan ? `<div class="import-list">${scan.servers.length ? scan.servers.map((server, index) => `
+      <label class="import-row">
+        <input type="checkbox" data-pick="${index}" ${server.already ? "" : "checked"}>
+        <span class="import-name">${esc(server.name)}</span>
+        <span class="import-source">${esc(server.source)}${server.already ? ` · ${esc(labels.mcpImportAlready)}` : ""}</span>
+        <code class="import-target">${esc(server.target)}</code>
+      </label>`).join("") : `<p class="muted">${esc(labels.mcpImportNone)}</p>`}
+      ${scan.problems.map((problem) => `<p class="muted tool-failed">${esc(labels.mcpUnreadable)} : ${esc(problem)}</p>`).join("")}
+    </div>` : ""}
+    <div class="actions-row">
+      <button class="btn btn-secondary" id="mcp-scan">${esc(labels.mcpImportScan)}</button>
+      ${scan?.servers.length ? `<button class="btn btn-primary" id="mcp-import">${esc(labels.mcpImportRun)}</button>` : ""}
+    </div>
+    <p class="muted" id="mcp-import-status" role="status"></p>
+  </div>`);
+  const importStatus = importCard.querySelector("#mcp-import-status");
+  importCard.querySelector("#mcp-scan").onclick = async () => {
+    try {
+      state.mcpScan = await invoke("scan_other_apps_mcp");
+      render();
+    } catch (error) {
+      importStatus.textContent = String(error);
+    }
+  };
+  const importButton = importCard.querySelector("#mcp-import");
+  if (importButton) {
+    importButton.onclick = async () => {
+      const picks = [...importCard.querySelectorAll("[data-pick]:checked")].map((box) => {
+        const server = scan.servers[Number(box.dataset.pick)];
+        return { source: server.source, name: server.name };
+      });
+      importButton.disabled = true;
+      try {
+        state.boot = await invoke("import_other_apps_mcp", { picks, workspacePath });
+        state.mcpScan = null;
+        render();
+      } catch (error) {
+        importStatus.textContent = String(error);
+        importButton.disabled = false;
+      }
+    };
+  }
+  frag.append(importCard);
 
   const addCard = $(`<div class="card">
     <span class="card-title">Ajouter un serveur MCP</span>

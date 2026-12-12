@@ -107,6 +107,171 @@ pub struct LoadedMcpConfigs {
     pub entries: Vec<ScopedMcpEntry>,
 }
 
+/// Reads the MCP servers out of a block pasted from a README or another app.
+/// Accepts `{"mcpServers": {...}}` (Claude, Cursor), `{"servers": {...}}` (VS Code),
+/// a bare map of servers, a single server, or a `"name": {...}` fragment.
+pub fn parse_mcp_block(text: &str) -> Result<Vec<(String, McpServerConfig)>> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("Paste the configuration of an MCP server first.");
+    }
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(first) => serde_json::from_str(&format!("{{{text}}}"))
+            .map_err(|_| anyhow::anyhow!("This block is not valid JSON: {first}"))?,
+    };
+    let Value::Object(object) = value else {
+        bail!("The block must be a JSON object.");
+    };
+    let map = ["mcpServers", "servers"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_object))
+        .or_else(|| object.get("mcp").and_then(|mcp| mcp.get("servers")).and_then(Value::as_object));
+    let servers = match map {
+        Some(map) => servers_from_map(map)?,
+        None if looks_like_server(&object) => {
+            let server = server_from_object(&object)?;
+            vec![(derived_server_name(&server), server)]
+        }
+        None => servers_from_map(&object)?,
+    };
+    if servers.is_empty() {
+        bail!("No MCP server was found in this block.");
+    }
+    Ok(servers)
+}
+
+fn looks_like_server(object: &serde_json::Map<String, Value>) -> bool {
+    ["command", "url", "serverUrl", "httpUrl"].iter().any(|key| object.contains_key(*key))
+}
+
+fn servers_from_map(map: &serde_json::Map<String, Value>) -> Result<Vec<(String, McpServerConfig)>> {
+    map.iter()
+        .map(|(name, entry)| {
+            let object = entry
+                .as_object()
+                .with_context(|| format!("The server \"{name}\" is not a JSON object."))?;
+            let server = server_from_object(object).with_context(|| format!("Server \"{name}\""))?;
+            Ok((name.trim().to_string(), server))
+        })
+        .collect()
+}
+
+fn server_from_object(object: &serde_json::Map<String, Value>) -> Result<McpServerConfig> {
+    let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let strings = |key: &str| -> HashMap<String, String> {
+        object
+            .get(key)
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let url = text("url").or_else(|| text("serverUrl")).or_else(|| text("httpUrl"));
+    let command = text("command").unwrap_or_default().to_string();
+    if url.is_none() && command.is_empty() {
+        bail!("it has neither a command nor a URL.");
+    }
+    let args = object
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| item.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Ok(McpServerConfig {
+        command,
+        args,
+        env: strings("env"),
+        enabled: object.get("disabled").and_then(Value::as_bool) != Some(true),
+        transport: if url.is_some() { "http".into() } else { "stdio".into() },
+        url: url.map(str::to_string),
+        headers: strings("headers"),
+    })
+}
+
+/// A name for a server pasted without one: the package it runs, or its host.
+fn derived_server_name(server: &McpServerConfig) -> String {
+    if let Some(url) = &server.url {
+        let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or("");
+        let parts: Vec<&str> = host.split('.').filter(|part| !part.is_empty()).collect();
+        let pick = match parts.as_slice() {
+            [.., name, _tld] if *name != "mcp" => *name,
+            [first, ..] => *first,
+            [] => "server",
+        };
+        return pick.to_string();
+    }
+    let package = server
+        .args
+        .iter()
+        .rev()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str)
+        .unwrap_or(&server.command);
+    let last = package.rsplit('/').next().unwrap_or(package);
+    let without_version = match last.rfind('@') {
+        Some(at) if at > 0 => &last[..at],
+        _ => last,
+    };
+    let name = without_version.trim_start_matches('@');
+    if name.is_empty() { "server".to_string() } else { name.to_string() }
+}
+
+/// An MCP server found in another app's settings.
+#[derive(Debug, Clone)]
+pub struct ExternalMcpServer {
+    pub source: &'static str,
+    pub name: String,
+    pub config: McpServerConfig,
+}
+
+/// What a search of the other apps found, and the files it could not read.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalMcpScan {
+    pub servers: Vec<ExternalMcpServer>,
+    pub problems: Vec<String>,
+}
+
+/// The settings files where Claude, Claude Code and Cursor keep their MCP servers.
+pub fn external_mcp_sources(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("Claude", home.join("Library/Application Support/Claude/claude_desktop_config.json")),
+        ("Claude Code", home.join(".claude.json")),
+        ("Cursor", home.join(".cursor/mcp.json")),
+    ]
+}
+
+/// Lists the MCP servers of the given settings files. A missing file is normal;
+/// a file that cannot be read or parsed is reported, never skipped in silence.
+pub fn scan_external_mcp(sources: &[(&'static str, PathBuf)]) -> ExternalMcpScan {
+    let mut scan = ExternalMcpScan::default();
+    for (source, path) in sources {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                scan.problems.push(format!("{source}: {err}"));
+                continue;
+            }
+        };
+        let parsed = serde_json::from_str::<Value>(&raw)
+            .map_err(anyhow::Error::from)
+            .and_then(|value| match value.get("mcpServers").and_then(Value::as_object) {
+                Some(map) => servers_from_map(map),
+                None => Ok(Vec::new()),
+            });
+        match parsed {
+            Ok(servers) => scan.servers.extend(
+                servers.into_iter().map(|(name, config)| ExternalMcpServer { source, name, config }),
+            ),
+            Err(err) => scan.problems.push(format!("{source}: {err:#}")),
+        }
+    }
+    scan
+}
+
 pub fn global_mcp_config_path(config_dir: &Path) -> PathBuf {
     config_dir.join("mcp.json")
 }
@@ -580,6 +745,61 @@ pub fn mcp_tools_to_openai_schemas(tools: &[McpToolInfo]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_block_gives_every_server() {
+        let block = r#"{"mcpServers": {"files": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "env": {"TOKEN": "x"}}, "remote": {"type": "http", "url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer y"}}}}"#;
+        let mut servers = parse_mcp_block(block).unwrap();
+        servers.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(servers[0].0, "files");
+        assert_eq!(servers[0].1.transport, "stdio");
+        assert_eq!(servers[0].1.args.len(), 3);
+        assert_eq!(servers[0].1.env.get("TOKEN").map(String::as_str), Some("x"));
+        assert_eq!(servers[1].0, "remote");
+        assert_eq!(servers[1].1.transport, "http");
+        assert_eq!(servers[1].1.url.as_deref(), Some("https://mcp.example.com/mcp"));
+    }
+
+    #[test]
+    fn a_fragment_or_a_lone_server_is_accepted() {
+        let fragment = parse_mcp_block(r#""rocketwright": {"command": "npx", "args": ["-y", "rocketwright"]}"#).unwrap();
+        assert_eq!(fragment[0].0, "rocketwright");
+        let lone = parse_mcp_block(r#"{"command": "npx", "args": ["-y", "@scope/weather-mcp@1.2.0"]}"#).unwrap();
+        assert_eq!(lone[0].0, "weather-mcp");
+        let vscode = parse_mcp_block(r#"{"servers": {"web": {"url": "https://example.com/mcp"}}}"#).unwrap();
+        assert_eq!(vscode[0].1.transport, "http");
+    }
+
+    #[test]
+    fn a_broken_block_is_refused_with_a_reason() {
+        assert!(parse_mcp_block("").is_err());
+        assert!(parse_mcp_block("not json").is_err());
+        assert!(parse_mcp_block(r#"{"mcpServers": {"x": {"args": []}}}"#).is_err());
+    }
+
+    #[test]
+    fn other_apps_are_scanned_and_bad_files_reported() {
+        let dir = std::env::temp_dir().join(format!("velox_mcp_scan_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("claude.json");
+        std::fs::write(&good, r#"{"numStartups": 3, "mcpServers": {"hub": {"command": "/usr/local/bin/hub"}}}"#).unwrap();
+        let none = dir.join("cursor.json");
+        std::fs::write(&none, r#"{"other": 1}"#).unwrap();
+        let bad = dir.join("broken.json");
+        std::fs::write(&bad, "{").unwrap();
+        let scan = scan_external_mcp(&[
+            ("Claude Code", good),
+            ("Cursor", none),
+            ("Claude", bad),
+            ("Missing", dir.join("absent.json")),
+        ]);
+        assert_eq!(scan.servers.len(), 1);
+        assert_eq!(scan.servers[0].name, "hub");
+        assert_eq!(scan.servers[0].source, "Claude Code");
+        assert_eq!(scan.problems.len(), 1);
+        assert!(scan.problems[0].starts_with("Claude:"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn merges_global_and_workspace_mcp_configs() {

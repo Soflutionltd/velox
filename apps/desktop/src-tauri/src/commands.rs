@@ -20,6 +20,7 @@ use velox_core::integrations::{
 use velox_core::mcp::{
     inspect_mcp_servers_with_trust, load_mcp_configs_with_trust, load_global_mcp_config,
     load_workspace_mcp_config, save_global_mcp_config, save_workspace_mcp_config, McpScope,
+    external_mcp_sources, parse_mcp_block, scan_external_mcp,
     McpServerConfig, McpServerStatus,
 };
 use velox_core::models::{gguf_model_name, scan_local_ggufs_in_dir};
@@ -1422,6 +1423,114 @@ pub async fn save_mcp(state: State<'_, AppState>, input: McpInput) -> Result<Boo
     file.mcp_servers.insert(name, server);
     save_global_mcp_config(&state.config_dir, &file).map_err(e)?;
     Ok(snapshot(&state, input.workspace_path).await)
+}
+
+fn save_mcp_servers(
+    state: &AppState,
+    scope: &str,
+    workspace_path: Option<&str>,
+    servers: Vec<(String, McpServerConfig)>,
+) -> Result<Option<String>, String> {
+    if scope == "workspace" {
+        let path = workspace_path.ok_or_else(|| "Choisis un dossier pour un connecteur local.".to_string())?;
+        let root = validate_workspace_root(Path::new(path)).map_err(e)?;
+        let mut file = load_workspace_mcp_config(&root);
+        file.mcp_servers.extend(servers);
+        save_workspace_mcp_config(&root, &file).map_err(e)?;
+        return Ok(Some(root.to_string_lossy().into_owned()));
+    }
+    let mut file = load_global_mcp_config(&state.config_dir);
+    file.mcp_servers.extend(servers);
+    save_global_mcp_config(&state.config_dir, &file).map_err(e)?;
+    Ok(workspace_path.map(str::to_string))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpBlockInput {
+    pub text: String,
+    pub scope: String,
+    pub workspace_path: Option<String>,
+}
+
+/// Adds every server of a pasted configuration block.
+#[tauri::command]
+pub async fn import_mcp_block(state: State<'_, AppState>, input: McpBlockInput) -> Result<Bootstrap, String> {
+    let servers = parse_mcp_block(&input.text).map_err(|err| format!("{err:#}"))?;
+    let workspace = save_mcp_servers(&state, &input.scope, input.workspace_path.as_deref(), servers)?;
+    Ok(snapshot(&state, workspace).await)
+}
+
+#[derive(Serialize)]
+pub struct ExternalMcpView {
+    pub source: String,
+    pub name: String,
+    /// What it runs or where it connects, without any key or token.
+    pub target: String,
+    pub already: bool,
+}
+
+#[derive(Serialize)]
+pub struct ExternalMcpScanView {
+    pub servers: Vec<ExternalMcpView>,
+    pub problems: Vec<String>,
+}
+
+fn home_for_scan() -> Result<PathBuf, String> {
+    dirs::home_dir().ok_or_else(|| "Dossier personnel introuvable.".to_string())
+}
+
+/// Lists the MCP servers already set up in Claude, Claude Code and Cursor.
+#[tauri::command]
+pub async fn scan_other_apps_mcp(state: State<'_, AppState>) -> Result<ExternalMcpScanView, String> {
+    let scan = scan_external_mcp(&external_mcp_sources(&home_for_scan()?));
+    let existing = load_global_mcp_config(&state.config_dir);
+    let servers = scan
+        .servers
+        .into_iter()
+        .map(|server| ExternalMcpView {
+            source: server.source.to_string(),
+            already: existing.mcp_servers.contains_key(&server.name),
+            target: server.config.url.clone().unwrap_or_else(|| {
+                std::iter::once(server.config.command.as_str())
+                    .chain(server.config.args.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
+            name: server.name,
+        })
+        .collect();
+    Ok(ExternalMcpScanView { servers, problems: scan.problems })
+}
+
+#[derive(Deserialize)]
+pub struct ExternalMcpPick {
+    pub source: String,
+    pub name: String,
+}
+
+/// Copies the chosen servers from the other apps into Velox's global connectors.
+#[tauri::command]
+pub async fn import_other_apps_mcp(
+    state: State<'_, AppState>,
+    picks: Vec<ExternalMcpPick>,
+    workspace_path: Option<String>,
+) -> Result<Bootstrap, String> {
+    if picks.is_empty() {
+        return Err("Coche au moins un connecteur.".into());
+    }
+    let scan = scan_external_mcp(&external_mcp_sources(&home_for_scan()?));
+    let mut chosen = Vec::new();
+    for pick in &picks {
+        let server = scan
+            .servers
+            .iter()
+            .find(|server| server.source == pick.source && server.name == pick.name)
+            .ok_or_else(|| format!("{} n'est plus dans {}.", pick.name, pick.source))?;
+        chosen.push((server.name.clone(), server.config.clone()));
+    }
+    let workspace = save_mcp_servers(&state, "global", workspace_path.as_deref(), chosen)?;
+    Ok(snapshot(&state, workspace).await)
 }
 
 #[derive(Deserialize)]
