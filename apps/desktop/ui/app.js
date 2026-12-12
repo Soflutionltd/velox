@@ -498,7 +498,7 @@ function messageNode(message, labels, live = false) {
   }
   const body = document.createElement("div");
   body.className = "msg-body";
-  body.innerHTML = message.content || !live || message.thinking
+  body.innerHTML = message.content || !live
     ? renderMarkdown(message.content || "")
     : `<span class="waiting-dots" role="status" aria-label="${esc(labels.waiting)}"><span></span><span></span><span></span></span>`;
   node.append(body);
