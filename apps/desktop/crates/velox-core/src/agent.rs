@@ -1118,7 +1118,18 @@ where
         if cancel.is_cancelled() {
             break;
         }
-        let data_lines = match stream.next().await {
+        // Wake up regularly even when no token arrives, so a stop is noticed
+        // within a quarter second instead of waiting on a stalled engine.
+        let next = match tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            stream.next(),
+        )
+        .await
+        {
+            Ok(item) => item,
+            Err(_) => continue,
+        };
+        let data_lines = match next {
             Some(chunk) => decoder.push(&chunk?)?,
             None => {
                 finished = true;

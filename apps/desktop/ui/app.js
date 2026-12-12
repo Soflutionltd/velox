@@ -357,6 +357,14 @@ function render() {
   const activeEl = document.activeElement?.id;
   const selStart = document.activeElement?.selectionStart;
 
+  const oldScroller = document.getElementById("messages-scroll");
+  let wasAtBottom = true;
+  let prevScrollTop = 0;
+  if (oldScroller) {
+    prevScrollTop = oldScroller.scrollTop;
+    wasAtBottom = oldScroller.scrollHeight - oldScroller.scrollTop - oldScroller.clientHeight < 140;
+  }
+
   root.innerHTML = "";
   const shell = $("<div class='shell'></div>");
   if (state.collapsed) shell.classList.add("collapsed");
@@ -373,7 +381,10 @@ function render() {
       if (typeof selStart === "number") searchEl.setSelectionRange(selStart, selStart);
     }
   }
-  scrollMessagesToBottom();
+  const newScroller = document.getElementById("messages-scroll");
+  if (newScroller) {
+    newScroller.scrollTop = wasAtBottom ? newScroller.scrollHeight : prevScrollTop;
+  }
 }
 
 function sidebar(labels, sessions, engine) {
