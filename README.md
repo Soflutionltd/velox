@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/Soflutionltd/velox/releases/latest"><img src="docs/assets/hero-banner.svg" width="100%" alt="Velox by Soflution. Your models. Your Mac. Full speed. Rust engine on native Metal, 100% on your Mac, agent chat."></a>
+<a href="https://github.com/Soflutionltd/velox/releases/latest"><img src="docs/assets/hero-banner.svg" width="100%" alt="Velox. Your models. Your Mac. Full speed. For Apple Silicon, by Soflution."></a>
 
 ### Download Velox for Mac
 
