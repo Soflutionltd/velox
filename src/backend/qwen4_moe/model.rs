@@ -3309,6 +3309,12 @@ pub fn spawn_qwen4_worker(path: PathBuf) -> Result<Qwen4Worker> {
                             {
                                 let _ = tx.send(StreamChunk::Error(format!("Qwen4 error: {e:#}")));
                             }
+                            // MLX keeps freed buffers for reuse. They help within one answer, but
+                            // their sizes follow the prompt length and rarely fit the next one:
+                            // kept, they grew the engine by about 400 MB per request.
+                            if let Err(e) = memory::clear_cache() {
+                                tracing::error!("Could not release the freed GPU buffers: {e}");
+                            }
                         }
                         Qwen4Command::Shutdown => break,
                     }
