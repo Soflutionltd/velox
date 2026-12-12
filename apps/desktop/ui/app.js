@@ -20,7 +20,6 @@ const icons = {
   plug: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/></svg>`,
   link: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
   sliders: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>`,
-  terminal: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
   globe: `<svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 0 0 18M12 3a13.5 13.5 0 0 1 0 18"/></svg>`,
 };
 
@@ -39,6 +38,18 @@ const dict = {
     emptySub: "Tout tourne en local sur votre machine. Choisissez un dossier en haut pour travailler sur vos fichiers.",
     emptyOffline: "Aucun moteur local actif. Ouvrez Paramètres pour démarrer un moteur.",
     reasoning: "Raisonnement",
+    toolKinds: {
+      read_url: ["page lue", "pages lues"],
+      web_search: ["recherche web", "recherches web"],
+      read_file: ["fichier lu", "fichiers lus"],
+      list_files: ["dossier parcouru", "dossiers parcourus"],
+      search_files: ["recherche dans les fichiers", "recherches dans les fichiers"],
+      edit: ["fichier modifié", "fichiers modifiés"],
+      run_shell: ["commande", "commandes"],
+      run_sql: ["requête", "requêtes"],
+      other: ["outil", "outils"],
+    },
+    toolFailed: "échec",
     allowOnce: "Autoriser une fois",
     allowChat: "Autoriser pour ce chat",
     deny: "Refuser",
@@ -93,6 +104,18 @@ const dict = {
     emptySub: "Everything runs locally on your computer. Pick a folder above to work directly on local files.",
     emptyOffline: "No local engine running. Open Settings to start an engine.",
     reasoning: "Reasoning",
+    toolKinds: {
+      read_url: ["page read", "pages read"],
+      web_search: ["web search", "web searches"],
+      read_file: ["file read", "files read"],
+      list_files: ["folder listed", "folders listed"],
+      search_files: ["file search", "file searches"],
+      edit: ["file changed", "files changed"],
+      run_shell: ["command", "commands"],
+      run_sql: ["query", "queries"],
+      other: ["tool", "tools"],
+    },
+    toolFailed: "failed",
     allowOnce: "Allow once",
     allowChat: "Allow for this chat",
     deny: "Deny",
@@ -485,6 +508,47 @@ function main(labels, engine) {
   return node;
 }
 
+const EDIT_TOOLS = new Set(["propose_edit", "create_file", "delete_file", "rename_file"]);
+
+function toolKind(name) {
+  if (EDIT_TOOLS.has(name)) return "edit";
+  return ["read_url", "web_search", "read_file", "list_files", "search_files", "run_shell", "run_sql"].includes(name)
+    ? name
+    : "other";
+}
+
+function toolTarget(tool) {
+  const args = tool.arguments || {};
+  const target = args.url ?? args.query ?? args.path ?? args.command ?? args.sql ?? args.pattern;
+  if (typeof target === "string" && target) return target;
+  return tool.name.replace(/^mcp_/, "").replace("_", " : ");
+}
+
+// One discreet line per message ("6 pages read · 1 web search"); each call opens to its result.
+function toolStrip(tools, labels) {
+  if (!tools.length) return null;
+  const counts = new Map();
+  for (const tool of tools) {
+    const kind = toolKind(tool.name);
+    counts.set(kind, (counts.get(kind) || 0) + 1);
+  }
+  const summary = [...counts].map(([kind, count]) => `${count} ${labels.toolKinds[kind][count > 1 ? 1 : 0]}`).join(" · ");
+  const running = tools.some((tool) => tool.pending);
+  const strip = $(`<details class="tool-strip">
+    <summary>${icons.chevron}<span>${esc(summary)}</span>${running ? `<span class="waiting-dots small" aria-hidden="true"><span></span><span></span><span></span></span>` : ""}</summary>
+    <div class="tool-list"></div>
+  </details>`);
+  const list = strip.querySelector(".tool-list");
+  for (const tool of tools) {
+    const kind = labels.toolKinds[toolKind(tool.name)][0];
+    list.append($(`<details class="tool-call${tool.is_error ? " failed" : ""}">
+      <summary><span class="tool-kind">${esc(kind)}</span><span class="tool-target">${esc(toolTarget(tool))}</span>${tool.is_error ? `<span class="tool-failed">${esc(labels.toolFailed)}</span>` : ""}</summary>
+      <pre>${esc(tool.result || "")}</pre>
+    </details>`));
+  }
+  return strip;
+}
+
 function messageNode(message, labels, live = false) {
   const isUser = message.role === "user";
   const node = $(`<article class="bubble ${isUser ? "user" : "assistant"}"></article>`);
@@ -498,17 +562,14 @@ function messageNode(message, labels, live = false) {
   }
   const body = document.createElement("div");
   body.className = "msg-body";
-  body.innerHTML = message.content || !live
+  const toolRunning = (message.tool_calls || []).some((tool) => tool.pending);
+  body.innerHTML = message.content || !live || toolRunning
     ? renderMarkdown(message.content || "")
     : `<span class="waiting-dots" role="status" aria-label="${esc(labels.waiting)}"><span></span><span></span><span></span></span>`;
   node.append(body);
 
-  for (const tool of message.tool_calls || []) {
-    node.append($(`<details class="tool">
-      <summary>${icons.terminal}<span>${esc(tool.name)}</span></summary>
-      <pre>${esc(tool.result || "")}</pre>
-    </details>`));
-  }
+  const strip = toolStrip(message.tool_calls || [], labels);
+  if (strip) node.insertBefore(strip, body);
 
   if (state.approval && live) {
     const [question, detail] = approvalText(state.approval, labels);
@@ -1242,7 +1303,13 @@ async function mainStart() {
     const data = event.payload;
     if (data.type === "thinking_delta") state.thinking += data.text;
     if (data.type === "content_delta") state.live += data.text;
-    if (data.type === "tool_call_result") state.tools.push({ name: data.name, result: data.result });
+    if (data.type === "tool_call_start") state.tools.push({ name: data.name, arguments: data.arguments, pending: true });
+    if (data.type === "tool_call_result") {
+      const started = state.tools.find((tool) => tool.pending && tool.name === data.name);
+      const finished = { result: data.result, is_error: data.is_error, pending: false };
+      if (started) Object.assign(started, finished);
+      else state.tools.push({ name: data.name, ...finished });
+    }
     if (data.type === "approval_required") state.approval = data;
     if (data.type === "turn_finished") {
       const tps = data.tokens_per_sec ? `${data.tokens_per_sec.toFixed(1)} tok/s` : "";

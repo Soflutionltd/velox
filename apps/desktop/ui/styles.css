@@ -700,36 +700,78 @@ svg {
 .think-body p:last-child { margin-bottom: 0; }
 
 /* Tools & approvals */
-.tool {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  overflow: hidden;
-  font-size: 12.5px;
-}
-
-.tool summary {
+.tool-strip summary,
+.tool-call summary {
   list-style: none;
   cursor: pointer;
-  padding: 8px 12px;
-  display: flex;
+  user-select: none;
+}
+
+.tool-strip summary::-webkit-details-marker,
+.tool-call summary::-webkit-details-marker { display: none; }
+
+.tool-strip > summary {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding: 3px 0;
+  font-size: 12.5px;
   font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.tool-strip > summary:hover { color: var(--ink); }
+.tool-strip > summary svg { transition: transform 150ms ease; }
+.tool-strip[open] > summary svg { transform: rotate(90deg); }
+
+.tool-list {
+  margin-top: 4px;
+  padding-left: 12px;
+  border-left: 2px solid var(--line-strong);
+  display: flex;
+  flex-direction: column;
+}
+
+.tool-call > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  min-width: 0;
+}
+
+.tool-call > summary:hover { color: var(--ink); }
+.tool-kind { flex: none; font-weight: 500; }
+
+.tool-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   color: var(--ink-soft);
 }
 
-.tool summary::-webkit-details-marker { display: none; }
-.tool pre {
-  margin: 0;
+.tool-failed { flex: none; color: var(--bad); font-weight: 500; }
+
+.tool-call pre {
+  margin: 4px 0 8px;
   padding: 10px 12px;
-  border-top: 1px solid var(--line);
+  border-radius: 8px;
   background: var(--code-bg);
   font-family: var(--font-mono);
   font-size: 12px;
-  overflow-x: auto;
+  overflow: auto;
   max-height: 220px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
+
+.waiting-dots.small { gap: 3px; padding: 0; }
+.waiting-dots.small span { width: 4px; height: 4px; }
 
 .approval {
   border: 1px solid var(--line-strong);
