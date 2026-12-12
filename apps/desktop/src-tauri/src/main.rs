@@ -43,6 +43,7 @@ fn main() {
         && commands::nothing_detected(&config);
 
     let approval_mode = velox_core::shell_policy::LiveMode::new(config.approval_mode);
+    let cancel = velox_core::agent::CancelFlag::new();
     let state = AppState {
         config_dir,
         data_dir,
@@ -54,6 +55,7 @@ fn main() {
         approval_wait: Arc::new(StdMutex::new(HashMap::new())),
         early_decisions: Arc::new(StdMutex::new(HashMap::new())),
         approval_mode,
+        cancel,
         busy: Arc::new(AtomicBool::new(false)),
         engine_autostarted: AtomicBool::new(false),
         active_abort: Arc::new(Mutex::new(None)),

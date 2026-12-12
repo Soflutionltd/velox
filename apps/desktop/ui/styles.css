@@ -1597,3 +1597,40 @@ svg {
 .mode-select { max-width: 150px; }
 .mode-select.risky, .foot-risky { color: var(--bad); }
 .foot-risky { font-weight: 500; }
+
+.bubble.queued {
+  opacity: 0.85;
+  border: 1px dashed var(--line-strong);
+  border-radius: 16px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.queued-text { white-space: pre-wrap; }
+.queued-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.queued-note {
+  flex: 1;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.queued-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--hover);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.queued-btn[data-send] {
+  background: var(--primary);
+  color: var(--primary-ink);
+}
+.queued-btn:hover { filter: brightness(0.95); }

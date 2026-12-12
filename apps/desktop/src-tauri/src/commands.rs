@@ -60,6 +60,8 @@ pub struct AppState {
     pub early_decisions: Arc<StdMutex<HashMap<String, ApprovalDecision>>>,
     /// The approval mode, read again at every tool call of a running answer.
     pub approval_mode: velox_core::shell_policy::LiveMode,
+    /// The stop switch for the answer being generated.
+    pub cancel: velox_core::agent::CancelFlag,
     pub busy: Arc<AtomicBool>,
     pub active_abort: Arc<Mutex<Option<AbortHandle>>>,
     /// Set once the app tried to start the engine by itself, so "Stop" is respected.
@@ -918,7 +920,9 @@ pub async fn send_message(
         web_search_enabled: input.web_search_enabled,
         web_search: web_search_cfg,
         shell_mode: state.approval_mode.clone(),
+        cancel: state.cancel.clone(),
     };
+    state.cancel.reset();
     let mut allowed: HashSet<String> = session.remembered_allowances();
     let approvals = state.approvals.clone();
     let waiters = state.approval_wait.clone();
@@ -983,15 +987,22 @@ pub async fn send_message(
         Err(_) => return Err("Génération arrêtée.".into()),
     };
     session.staged_edits.extend(outcome.staged_edits);
-    session.messages.push(UiMessage {
-        id: uuid::Uuid::new_v4().to_string(),
-        role: "assistant".into(),
-        content: outcome.content,
-        thinking: outcome.thinking,
-        tool_calls: outcome.tool_logs,
-        attachments: Vec::new(),
-        status: "complete".into(),
-    });
+    // Keep what the answer produced, even when stopped early, so the thread
+    // never loses the model's words, thoughts or tool calls. Skip only a stop
+    // that produced nothing at all.
+    let produced_something =
+        !outcome.content.trim().is_empty() || outcome.thinking.is_some() || !outcome.tool_logs.is_empty();
+    if produced_something {
+        session.messages.push(UiMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: "assistant".into(),
+            content: outcome.content,
+            thinking: outcome.thinking,
+            tool_calls: outcome.tool_logs,
+            attachments: Vec::new(),
+            status: if outcome.stopped { "stopped".into() } else { "complete".into() },
+        });
+    }
     session.remember_allowances(&allowed);
     session.updated_at = now_epoch();
     save_session(&state.data_dir, &session).map_err(e)?;
@@ -1000,8 +1011,14 @@ pub async fn send_message(
 
 #[tauri::command]
 pub async fn stop_generation(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(handle) = state.active_abort.lock().await.take() {
-        handle.abort();
+    // Ask the turn to stop and let it finish gracefully: it saves what it has
+    // already written. Any approval modal waiting for the person is released as
+    // a refusal so the turn is not stuck.
+    state.cancel.cancel();
+    if let Ok(mut approvals) = state.approvals.lock() {
+        for (_id, tx) in approvals.drain() {
+            let _ = tx.send(ApprovalDecision::Deny);
+        }
     }
     Ok(())
 }

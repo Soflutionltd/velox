@@ -34,6 +34,9 @@ const dict = {
     folder: "Ouvrir un dossier",
     diffs: "Diffs",
     placeholder: "Écrire un message…",
+    queuedNote: "En attente. Part dès que Velox a fini.",
+    sendNow: "Envoyer maintenant (coupe la réponse en cours)",
+    cancelQueued: "Retirer ce message",
     emptyTitle: "Comment puis-je vous aider ?",
     emptySub: "Tout tourne en local sur votre machine. Choisissez un dossier en haut pour travailler sur vos fichiers.",
     emptyOffline: "Aucun moteur local actif. Ouvrez Paramètres pour démarrer un moteur.",
@@ -118,6 +121,9 @@ const dict = {
     folder: "Open folder",
     diffs: "Diffs",
     placeholder: "Message Velox…",
+    queuedNote: "Waiting. Sends as soon as Velox is done.",
+    sendNow: "Send now (cuts the running answer)",
+    cancelQueued: "Remove this message",
     emptyTitle: "How can I help?",
     emptySub: "Everything runs locally on your computer. Pick a folder above to work directly on local files.",
     emptyOffline: "No local engine running. Open Settings to start an engine.",
@@ -205,6 +211,7 @@ const state = {
   collapsed: false,
   diffs: false,
   streaming: false,
+  queued: null,
   live: "",
   thinking: "",
   tools: [],
@@ -309,9 +316,16 @@ async function boot(openSettings) {
   render();
 }
 
-function scrollMessagesToBottom() {
+function scrollMessagesToBottom(force = false) {
   const scroller = document.getElementById("messages-scroll");
-  if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  if (!scroller) return;
+  // While streaming, do not yank the view down if the person has scrolled up
+  // to read earlier text. Only follow along when they are already at the end.
+  if (!force) {
+    const gap = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    if (gap > 140) return;
+  }
+  scroller.scrollTop = scroller.scrollHeight;
 }
 
 function updateLiveBubble() {
@@ -543,6 +557,19 @@ function main(labels, engine) {
     );
     liveNode.id = "live-assistant";
     box.append(liveNode);
+  }
+  if (state.queued) {
+    const queued = $(`<article class="bubble user queued">
+      <div class="queued-text">${esc(state.queued.prompt)}</div>
+      <div class="queued-foot">
+        <span class="queued-note">${esc(labels.queuedNote)}</span>
+        <button class="queued-btn" data-send title="${esc(labels.sendNow)}">${icons.arrowUp}</button>
+        <button class="queued-btn" data-cancel title="${esc(labels.cancelQueued)}">${icons.close}</button>
+      </div>
+    </article>`);
+    queued.querySelector("[data-send]").onclick = async () => { await invoke("stop_generation"); };
+    queued.querySelector("[data-cancel]").onclick = () => { state.queued = null; render(); };
+    box.append(queued);
   }
   if (state.diffs) node.append(diffPanel(labels));
   return node;
@@ -1379,37 +1406,58 @@ function wire() {
 
   document.getElementById("composer")?.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (state.streaming) { await invoke("stop_generation"); return; }
+    if (state.streaming) {
+      const text = state.draft.trim();
+      // The square with an empty box stops; text typed while Velox works waits
+      // its turn instead of cutting the running answer.
+      if (!text) { await invoke("stop_generation"); return; }
+      state.queued = { prompt: text, attachments: [...state.attachments] };
+      state.draft = "";
+      state.attachments = [];
+      render();
+      return;
+    }
     const promptText = state.draft.trim();
     if (!promptText) return;
-    if (!state.session) state.session = await invoke("create_session", { projectId: null });
+    const attachments = [...state.attachments];
     state.draft = "";
-    state.streaming = true;
-    state.live = "";
-    state.thinking = "";
-    state.tools = [];
-    state.error = "";
-    state.session.messages.push({ role: "user", content: promptText });
-    render();
-    try {
-      state.session = await invoke("send_message", {
-        input: {
-          sessionId: state.session.id,
-          prompt: promptText,
-          attachments: state.attachments,
-          webSearchEnabled: Boolean(state.webSearch),
-        },
-      });
-      state.attachments = [];
-      await boot(false);
-    } catch (error) {
-      state.error = String(error);
-    } finally {
-      state.streaming = false;
-      state.approval = null;
-      render();
-    }
+    state.attachments = [];
+    await runTurn(promptText, attachments);
   });
+}
+
+async function runTurn(promptText, attachments) {
+  if (!state.session) state.session = await invoke("create_session", { projectId: null });
+  state.streaming = true;
+  state.live = "";
+  state.thinking = "";
+  state.tools = [];
+  state.error = "";
+  state.session.messages.push({ role: "user", content: promptText });
+  render();
+  requestAnimationFrame(() => scrollMessagesToBottom(true));
+  try {
+    state.session = await invoke("send_message", {
+      input: {
+        sessionId: state.session.id,
+        prompt: promptText,
+        attachments,
+        webSearchEnabled: Boolean(state.webSearch),
+      },
+    });
+    await boot(false);
+  } catch (error) {
+    state.error = String(error);
+  } finally {
+    state.streaming = false;
+    state.approval = null;
+    render();
+  }
+  if (state.queued) {
+    const next = state.queued;
+    state.queued = null;
+    await runTurn(next.prompt, next.attachments);
+  }
 }
 
 function openSession(session) {

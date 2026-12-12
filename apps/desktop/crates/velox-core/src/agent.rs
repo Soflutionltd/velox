@@ -166,6 +166,30 @@ impl std::fmt::Display for EndpointUnreachable {
 
 impl std::error::Error for EndpointUnreachable {}
 
+/// A shared stop switch for a running answer. Setting it lets the turn end
+/// gracefully and keep what it has already written, thought and run, instead
+/// of being killed and losing everything.
+#[derive(Debug, Clone, Default)]
+pub struct CancelFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn reset(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
@@ -239,6 +263,8 @@ pub struct TurnParams {
     pub web_search: WebSearchConfig,
     /// How much the agent may do without asking (terminal, web, MCP tools that write).
     pub shell_mode: LiveMode,
+    /// The stop switch for this answer.
+    pub cancel: CancelFlag,
 }
 
 pub struct TurnOutcome {
@@ -249,6 +275,8 @@ pub struct TurnOutcome {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub tokens_per_sec: f64,
+    /// True when the person stopped the answer before it finished on its own.
+    pub stopped: bool,
 }
 
 /// Runs a multi-step local tool-calling agent turn over an OpenAI-compatible SSE endpoint.
@@ -368,8 +396,13 @@ where
         .saturating_sub(tool_schema_tokens)
         .max(1024);
     let steps = params.max_steps.max(1);
+    let mut stopped = false;
 
     for _step in 0..steps {
+        if params.cancel.is_cancelled() {
+            stopped = true;
+            break;
+        }
         let (compacted, did_compact) = compact_messages(messages, budget, 6);
         messages = compacted;
         if did_compact {
@@ -398,6 +431,7 @@ where
             params.enable_thinking,
             max_tokens,
             params.api_key.as_deref(),
+            &params.cancel,
             &mut emit,
         )
         .await?;
@@ -422,6 +456,14 @@ where
         } else {
             parse_tool_calls_from_text(&clean_content)
         };
+
+        if params.cancel.is_cancelled() {
+            if !visible_text.trim().is_empty() {
+                final_content = visible_text;
+            }
+            stopped = true;
+            break;
+        }
 
         if tool_calls.is_empty() {
             final_content = visible_text;
@@ -561,6 +603,7 @@ where
                     prompt_tokens: total_prompt_tokens,
                     completion_tokens: total_completion_tokens,
                     tokens_per_sec: tps,
+                    stopped: false,
                 });
             }
         }
@@ -568,7 +611,7 @@ where
 
     // If the model exhausted its tool steps without writing a final answer, run one
     // final no-tools synthesis pass so all gathered context produces an actual reply.
-    if final_content.trim().is_empty() && !tool_logs.is_empty() {
+    if !stopped && final_content.trim().is_empty() && !tool_logs.is_empty() {
         messages.push(ChatTurnMessage::text(
             "user",
             "You have reached the tool step limit for this turn. Using the information you already gathered above, write your complete, well-structured answer now without calling any more tools.",
@@ -596,6 +639,7 @@ where
                 params.enable_thinking,
                 synth_max_tokens,
                 params.api_key.as_deref(),
+                &params.cancel,
                 &mut emit,
             )
             .await
@@ -620,7 +664,7 @@ where
         }
     }
 
-    if final_content.trim().is_empty() {
+    if final_content.trim().is_empty() && !stopped {
         final_content = "I reached the step limit for this turn. The tool results and any proposed edits are available above; tell me which step to continue.".into();
     }
     let secs = turn_start.elapsed().as_secs_f64().max(0.01);
@@ -645,6 +689,7 @@ where
         prompt_tokens: total_prompt_tokens,
         completion_tokens: total_completion_tokens,
         tokens_per_sec: tps,
+        stopped,
     })
 }
 
@@ -951,6 +996,7 @@ async fn stream_completion<E>(
     enable_thinking: bool,
     max_tokens: usize,
     api_key: Option<&str>,
+    cancel: &CancelFlag,
     emit: &mut E,
 ) -> Result<StreamedCompletion>
 where
@@ -1069,6 +1115,9 @@ where
     let mut finished = false;
 
     loop {
+        if cancel.is_cancelled() {
+            break;
+        }
         let data_lines = match stream.next().await {
             Some(chunk) => decoder.push(&chunk?)?,
             None => {
@@ -1311,6 +1360,7 @@ mod tests {
             web_search_enabled: false,
             web_search: WebSearchConfig::default(),
             shell_mode: LiveMode::new(ShellMode::Ask),
+            cancel: CancelFlag::new(),
         };
         let mut allowed = HashSet::new();
         let err = run_agent_turn(
