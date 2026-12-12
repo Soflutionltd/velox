@@ -133,6 +133,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::preset::AppPreset;
+use crate::shell_policy::{shell_verdict, ShellMode, ShellVerdict};
 use crate::compaction::{compact_messages, ChatTurnMessage};
 use crate::guard::{
     is_destructive_command, parse_tool_calls_from_text, split_thinking, CircuitBreaker,
@@ -141,7 +142,7 @@ use crate::guard::{
 use crate::mcp::{invoke_mcp_tool, mcp_tools_to_openai_schemas, McpConfigFile, McpToolInfo};
 use crate::tools::{
     apply_staged_edit, build_staged_edit, execute_sql_tool, list_workspace_files_for_agent,
-    openai_tool_schemas, read_workspace_file, run_shell_command, search_workspace_files_in,
+    openai_tool_schemas, read_workspace_file, run_shell_in, search_workspace_files_in,
     validate_workspace_root, StagedEdit, StagedEditKind,
 };
 use crate::web_search::{
@@ -169,7 +170,6 @@ impl std::error::Error for EndpointUnreachable {}
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     AllowOnce,
-    AllowAlways,
     Deny,
 }
 
@@ -237,6 +237,8 @@ pub struct TurnParams {
     pub web_search_enabled: bool,
     /// Search provider settings (DuckDuckGo default, Brave, Tavily, or SearXNG).
     pub web_search: WebSearchConfig,
+    /// How much the agent may do without asking (terminal, web, MCP tools that write).
+    pub shell_mode: ShellMode,
 }
 
 pub struct TurnOutcome {
@@ -265,6 +267,9 @@ where
         Some(p) => Some(validate_workspace_root(p)?),
         None => None,
     };
+    // The terminal works in every chat: from the project folder when one is
+    // open, otherwise from the home folder. The approval mode guards it.
+    let shell_dir = validated_ws.clone().or_else(dirs::home_dir);
 
     let mut messages = Vec::new();
     let system_prompt = build_system_prompt(
@@ -286,7 +291,6 @@ where
     messages.extend(params.history);
 
     let mcp_schemas = mcp_tools_to_openai_schemas(&params.mcp_tools);
-    let allow_shell = true;
     let has_workspace = validated_ws.is_some();
     let base_allowed: Vec<&str> = if params.app_preset == AppPreset::Chat {
         params.app_preset.allowed_tools().to_vec()
@@ -302,13 +306,13 @@ where
             .allowed_tools()
             .iter()
             .copied()
-            .filter(|name| matches!(*name, "run_sql" | "web_search" | "read_url"))
+            .filter(|name| matches!(*name, "run_shell" | "run_sql" | "web_search" | "read_url"))
             .collect()
     };
     let filtered: Vec<&str> = base_allowed
         .into_iter()
         .filter(|name| match *name {
-            "run_shell" => has_workspace && allow_shell,
+            "run_shell" => shell_dir.is_some(),
             "list_files" | "read_file" | "search_files" | "propose_edit" | "create_file"
             | "delete_file" | "rename_file" => has_workspace,
             "run_sql" => true,
@@ -470,6 +474,8 @@ where
                     &tc.name,
                     &tc.arguments,
                     validated_ws.as_deref(),
+                    shell_dir.as_deref(),
+                    params.shell_mode,
                     params.auto_apply_edits,
                     &params.web_search,
                     &params.mcp_config,
@@ -647,6 +653,8 @@ async fn execute_tool_call<E, A, AFut>(
     name: &str,
     args: &Value,
     workspace: Option<&std::path::Path>,
+    shell_dir: Option<&std::path::Path>,
+    mode: ShellMode,
     auto_apply: bool,
     web_search_cfg: &WebSearchConfig,
     mcp_config: &McpConfigFile,
@@ -793,7 +801,7 @@ where
             Ok((execute_sql_tool(workspace, query)?, None))
         }
         "run_shell" => {
-            let root = workspace.context("No workspace folder is selected")?;
+            let dir = shell_dir.context("No folder to run commands from")?;
             let command = args
                 .get("command")
                 .and_then(|v| v.as_str())
@@ -803,7 +811,7 @@ where
                 bail!("Blocked destructive shell command `{command}`: {reason}");
             }
 
-            if !always_allowed.contains("run_shell") {
+            if shell_verdict(mode, command) == ShellVerdict::Ask {
                 let req_id = uuid::Uuid::new_v4().to_string();
                 let summary = format!("Run shell command: `{command}`");
                 emit(AgentEvent::ApprovalRequired {
@@ -814,22 +822,19 @@ where
                 });
                 match ask_approval(req_id, "run_shell".to_string(), summary, args.clone()).await {
                     ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowAlways => {
-                        always_allowed.insert("run_shell".to_string());
-                    }
                     ApprovalDecision::Deny => {
                         bail!("User denied shell command `{command}`");
                     }
                 }
             }
-            Ok((run_shell_command(root, command).await?, None))
+            Ok((run_shell_in(dir, command).await?, None))
         }
         "web_search" => {
             let query = args
                 .get("query")
                 .and_then(|v| v.as_str())
                 .context("Missing `query`")?;
-            if !always_allowed.contains("web_search") {
+            if mode != ShellMode::AcceptAll && !always_allowed.contains("web_search") {
                 let req_id = uuid::Uuid::new_v4().to_string();
                 let summary = format!("Search the web for: `{query}`");
                 emit(AgentEvent::ApprovalRequired {
@@ -840,9 +845,6 @@ where
                 });
                 match ask_approval(req_id, "web_search".to_string(), summary, args.clone()).await {
                     ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowAlways => {
-                        always_allowed.insert("web_search".to_string());
-                    }
                     ApprovalDecision::Deny => {
                         bail!("User denied web search for `{query}`");
                     }
@@ -857,7 +859,7 @@ where
                 .context("Missing `url`")?;
             let validated = validate_public_url(raw_url)?;
             let url_str = validated.to_string();
-            if !always_allowed.contains("read_url") {
+            if mode != ShellMode::AcceptAll && !always_allowed.contains("read_url") {
                 let req_id = uuid::Uuid::new_v4().to_string();
                 let summary = format!("Read web page: `{url_str}`");
                 emit(AgentEvent::ApprovalRequired {
@@ -868,9 +870,6 @@ where
                 });
                 match ask_approval(req_id, "read_url".to_string(), summary, args.clone()).await {
                     ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowAlways => {
-                        always_allowed.insert("read_url".to_string());
-                    }
                     ApprovalDecision::Deny => {
                         bail!("User denied reading `{url_str}`");
                     }
@@ -882,7 +881,7 @@ where
             let info = mcp_lookup
                 .get(other)
                 .with_context(|| format!("Unknown tool `{other}`"))?;
-            if !info.read_only && !always_allowed.contains(other) {
+            if mode != ShellMode::AcceptAll && !info.read_only && !always_allowed.contains(other) {
                 let req_id = uuid::Uuid::new_v4().to_string();
                 let summary = format!("Run MCP tool `{}` on `{}`", info.name, info.server);
                 emit(AgentEvent::ApprovalRequired {
@@ -893,9 +892,6 @@ where
                 });
                 match ask_approval(req_id, other.to_string(), summary, args.clone()).await {
                     ApprovalDecision::AllowOnce => {}
-                    ApprovalDecision::AllowAlways => {
-                        always_allowed.insert(other.to_string());
-                    }
                     ApprovalDecision::Deny => {
                         bail!("User denied MCP tool `{other}`");
                     }
@@ -1253,7 +1249,7 @@ fn build_system_prompt(
         parts.push(format!("Workspace root: `{}`. All tool paths must be relative to this folder; never pass absolute paths. {mode_note}", ws.display()));
     } else {
         parts.push(
-            "No workspace folder is currently selected. You can still answer directly or run SQL queries via `run_sql`."
+            "No workspace folder is currently selected. You can still answer directly, run SQL queries via `run_sql`, and run terminal commands via `run_shell` from the user's home folder."
                 .to_string(),
         );
     }
@@ -1314,6 +1310,7 @@ mod tests {
             api_key: None,
             web_search_enabled: false,
             web_search: WebSearchConfig::default(),
+            shell_mode: ShellMode::Ask,
         };
         let mut allowed = HashSet::new();
         let err = run_agent_turn(

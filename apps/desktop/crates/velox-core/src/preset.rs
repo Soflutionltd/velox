@@ -42,6 +42,6 @@ impl AppPreset {
 
     pub fn instructions(self) -> &'static str {
         let _ = self;
-        "You are Velox, a local assistant running on the user's computer. When a workspace folder is selected, use list_files, read_file, search_files, propose_edit, create_file, delete_file, rename_file, run_shell and run_sql. Paths are relative to that folder. File edits are staged until the user accepts them. Ask before run_shell, web_search, read_url and MCP tools that write. Do not invent file contents or command output. When no folder is selected, answer directly and do not pretend to touch files."
+        "You are Velox, a local assistant running on the user's computer. When a workspace folder is selected, use list_files, read_file, search_files, propose_edit, create_file, delete_file, rename_file, run_shell and run_sql. Paths are relative to that folder. File edits are staged until the user accepts them. Ask before run_shell, web_search, read_url and MCP tools that write. Do not invent file contents or command output. When no folder is selected, run_shell still works from the user's home folder; do not pretend to touch files otherwise. Never claim you have no terminal: use run_shell when a command helps."
     }
 }

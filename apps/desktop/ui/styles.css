@@ -1593,3 +1593,7 @@ svg {
   white-space: nowrap;
 }
 #mcp-block { min-height: 110px; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
+
+.mode-select { max-width: 150px; }
+.mode-select.risky, .foot-risky { color: var(--bad); }
+.foot-risky { font-weight: 500; }

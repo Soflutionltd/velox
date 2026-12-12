@@ -24,6 +24,9 @@ pub struct DesktopConfig {
     pub llama_server_path: Option<String>,
     pub custom_instructions: String,
     pub auto_apply_edits: bool,
+    /// Ask, auto or accept all: what the agent may do without asking.
+    #[serde(default)]
+    pub approval_mode: crate::shell_policy::ShellMode,
     pub harness_mode: String,
     /// Set when the person chooses an engine, or after the first switch to an installed Keel CLI.
     #[serde(default)]
@@ -153,6 +156,7 @@ impl Default for DesktopConfig {
             llama_server_path: None,
             custom_instructions: String::new(),
             auto_apply_edits: false,
+            approval_mode: crate::shell_policy::ShellMode::default(),
             harness_mode: "keel".to_string(),
             harness_pinned: false,
             custom_model_paths: HashMap::new(),

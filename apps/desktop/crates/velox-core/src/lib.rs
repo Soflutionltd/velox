@@ -17,6 +17,7 @@ pub mod runtime;
 pub mod sessions;
 pub mod setup;
 pub mod shell_path;
+pub mod shell_policy;
 pub mod sql_sandbox;
 pub mod streaming;
 pub mod tools;

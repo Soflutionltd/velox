@@ -63,7 +63,13 @@ const dict = {
     mcpImportAlready: "déjà dans Velox",
     mcpUnreadable: "Illisible",
     allowOnce: "Autoriser une fois",
-    allowChat: "Autoriser pour ce chat",
+    approvalMode: "Autorisations",
+    approvalModes: {
+      ask: ["Demander", "Velox vous demande avant chaque commande du terminal"],
+      auto: ["Auto", "Les commandes qui ne font que lire passent seules ; les autres vous sont demandées"],
+      accept_all: ["Tout accepter", "Plus aucune question, sauf pour les actions sensibles (administrateur, effacement de dossiers, publication)"],
+    },
+    acceptAllOn: "Tout accepter est actif",
     deny: "Refuser",
     accept: "Accepter",
     reject: "Refuser",
@@ -141,7 +147,13 @@ const dict = {
     mcpImportAlready: "already in Velox",
     mcpUnreadable: "Unreadable",
     allowOnce: "Allow once",
-    allowChat: "Allow for this chat",
+    approvalMode: "Permissions",
+    approvalModes: {
+      ask: ["Ask", "Velox asks before every terminal command"],
+      auto: ["Auto", "Commands that only read run alone; anything else asks"],
+      accept_all: ["Accept all", "No more questions, except for sensitive actions (administrator, deleting folders, publishing)"],
+    },
+    acceptAllOn: "Accept all is on",
     deny: "Deny",
     accept: "Accept",
     reject: "Reject",
@@ -434,6 +446,7 @@ function main(labels, engine) {
   const currentModel = pickedModel(engine);
 
   const directEdits = Boolean(state.boot?.config?.auto_apply_edits);
+  const approvalMode = state.boot?.config?.approval_mode || "auto";
   node.innerHTML = `
     <header class="chat-head">
       <div class="head-left">
@@ -469,6 +482,9 @@ function main(labels, engine) {
               </button>
             </div>
             <div class="composer-right">
+              <select class="model-select mode-select ${approvalMode === "accept_all" ? "risky" : ""}" id="approval-mode" aria-label="${esc(labels.approvalMode)}" title="${esc(labels.approvalModes[approvalMode][1])}">
+                ${Object.entries(labels.approvalModes).map(([mode, [name, hint]]) => `<option value="${mode}" title="${esc(hint)}" ${mode === approvalMode ? "selected" : ""}>${esc(name)}</option>`).join("")}
+              </select>
               <select class="model-select" id="model" aria-label="${esc(labels.model)}"></select>
               <button class="send-btn" id="go" type="submit" aria-label="${state.streaming ? "Stop" : "Envoyer"}">
                 ${state.streaming ? icons.stop : icons.arrowUp}
@@ -477,7 +493,7 @@ function main(labels, engine) {
           </div>
         </form>
         <div class="composer-foot">
-          <span class="foot-host">${icons.laptop}<span>${esc(folder || labels.thisMac)}</span>${state.webSearch ? `<span class="foot-web">· ${icons.globe} ${esc(labels.webSearchOn)}</span>` : ""}</span>
+          <span class="foot-host">${icons.laptop}<span>${esc(folder || labels.thisMac)}</span>${state.webSearch ? `<span class="foot-web">· ${icons.globe} ${esc(labels.webSearchOn)}</span>` : ""}${approvalMode === "accept_all" ? `<span class="foot-risky">· ${esc(labels.acceptAllOn)}</span>` : ""}</span>
           <span>${esc(state.stats || (engineReady(engine) ? currentModel : labels.offline))}</span>
         </div>
       </div>
@@ -602,7 +618,6 @@ function messageNode(message, labels, live = false) {
       <pre class="approval-detail">${esc(detail || "")}</pre>
       <div class="approval-actions">
         <button class="btn btn-primary btn-sm" data-dec="allow_once">${esc(labels.allowOnce)}</button>
-        <button class="btn btn-secondary btn-sm" data-dec="allow_always">${esc(labels.allowChat)}</button>
         <button class="btn btn-ghost btn-sm" data-dec="deny">${esc(labels.deny)}</button>
       </div>
     </div>`);
@@ -1304,6 +1319,10 @@ function wire() {
   });
   document.getElementById("web-toggle")?.addEventListener("click", () => {
     state.webSearch = !state.webSearch;
+    render();
+  });
+  document.getElementById("approval-mode")?.addEventListener("change", async (event) => {
+    state.boot.config.approval_mode = await invoke("set_approval_mode", { mode: event.target.value });
     render();
   });
   document.getElementById("direct-edits")?.addEventListener("click", async () => {

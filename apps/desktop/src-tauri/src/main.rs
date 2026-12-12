@@ -99,6 +99,7 @@ fn main() {
             commands::test_engine,
             commands::save_mcp,
             commands::import_mcp_block,
+            commands::set_approval_mode,
             commands::scan_other_apps_mcp,
             commands::import_other_apps_mcp,
             commands::remove_mcp,

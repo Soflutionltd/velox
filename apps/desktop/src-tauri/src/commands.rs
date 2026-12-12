@@ -915,6 +915,7 @@ pub async fn send_message(
         api_key,
         web_search_enabled: input.web_search_enabled,
         web_search: web_search_cfg,
+        shell_mode: cfg.approval_mode,
     };
     let mut allowed: HashSet<String> = session.remembered_allowances();
     let approvals = state.approvals.clone();
@@ -1007,7 +1008,6 @@ pub async fn stop_generation(state: State<'_, AppState>) -> Result<(), String> {
 pub async fn respond_approval(state: State<'_, AppState>, id: String, decision: String) -> Result<(), String> {
     let decision = match decision.as_str() {
         "allow_once" => ApprovalDecision::AllowOnce,
-        "allow_always" => ApprovalDecision::AllowAlways,
         _ => ApprovalDecision::Deny,
     };
     if let Some(tx) = state.approvals.lock().map_err(e)?.remove(&id) {
@@ -1241,6 +1241,18 @@ pub async fn use_provider(
     state.engine.lock().await.runtime.stop_sync();
     attach_engine(&state).await;
     Ok(snapshot(&state, None).await)
+}
+
+/// Sets what the agent may do without asking: `ask`, `auto` or `accept_all`.
+#[tauri::command]
+pub async fn set_approval_mode(
+    state: State<'_, AppState>,
+    mode: velox_core::shell_policy::ShellMode,
+) -> Result<velox_core::shell_policy::ShellMode, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.approval_mode = mode;
+    save_config(&state.config_dir, &cfg).map_err(e)?;
+    Ok(mode)
 }
 
 /// Lets the agent write in the chosen folder without a review, or asks for one again.

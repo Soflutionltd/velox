@@ -934,6 +934,15 @@ async fn read_capped_and_drain<R: tokio::io::AsyncRead + Unpin>(
 
 pub async fn run_shell_command(root: &Path, command: &str) -> Result<String> {
     let canon_root = validate_workspace_root(root)?;
+    run_shell_in(&canon_root, command).await
+}
+
+/// Runs `command` from `dir`, which the caller has already chosen: the open
+/// project folder, or the home folder when no project is open.
+pub async fn run_shell_in(dir: &Path, command: &str) -> Result<String> {
+    let canon_root = dir
+        .canonicalize()
+        .with_context(|| format!("Folder not found: {}", dir.display()))?;
     if let Some(reason) = is_destructive_shell_command(command) {
         bail!("Blocked destructive command ({reason}): {command}");
     }
