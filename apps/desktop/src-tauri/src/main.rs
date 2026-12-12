@@ -80,6 +80,7 @@ fn main() {
             commands::pick_folder,
             commands::set_workspace,
             commands::import_attachment,
+            commands::import_dropped,
             commands::send_message,
             commands::stop_generation,
             commands::respond_approval,

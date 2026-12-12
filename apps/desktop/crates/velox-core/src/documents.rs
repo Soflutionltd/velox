@@ -218,7 +218,7 @@ pub fn import_document_bytes(name: &str, bytes: &[u8]) -> Result<Document> {
         ext if is_text_extension(ext) => {
             String::from_utf8(bytes.to_vec()).context("This file is not UTF-8 text. Export it as UTF-8 and try again.")?
         }
-        _ => bail!("Attach a PDF, DOCX, text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
+        _ => bail!("Attach a PDF, DOCX, ZIP, text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
         bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");
@@ -255,6 +255,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
     let text = match kind.as_str() {
         "pdf" => pdf_extract::extract_text_from_mem(&bytes).context("Could not read this PDF. Scanned pages need OCR; try a text-based PDF or paste its text.")?,
         "docx" => extract_docx(&bytes)?,
+        "zip" => extract_zip(&bytes)?,
         ext if is_image_extension(ext) => {
             if bytes.len() <= MAX_IMAGE_PREVIEW_BYTES {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
@@ -265,7 +266,7 @@ pub fn import_document(path: &Path) -> Result<Document> {
             text
         }
         ext if is_text_extension(ext) => String::from_utf8(bytes).context("This file is not UTF-8 text. Export it as UTF-8 and try again.")?,
-        _ => bail!("Attach a PDF, DOCX, text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
+        _ => bail!("Attach a PDF, DOCX, ZIP, text, Markdown, CSV, source-code file, or image (PNG, JPG, WebP, BMP, TIFF)."),
     };
     if text.trim().is_empty() {
         bail!("No readable text found. Scanned PDFs need OCR before they can be attached.");
@@ -285,6 +286,47 @@ pub fn import_document(path: &Path) -> Result<Document> {
         image_data_url,
         image_only,
     })
+}
+
+/// Most entries an archive may hold before it is refused.
+const MAX_ZIP_ENTRIES: usize = 2_000;
+
+/// A ZIP as text: the list of its files, then the text of every readable one
+/// (text, code, PDF, DOCX), until the attachment text limit is reached.
+fn extract_zip(bytes: &[u8]) -> Result<String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).context("This ZIP file is damaged")?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        bail!("This ZIP holds more than {MAX_ZIP_ENTRIES} files; attach the folder you need instead");
+    }
+    let mut listing = String::from("Files in this archive:\n");
+    let mut contents = String::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        let name = entry.name().to_string();
+        let hidden = name.starts_with("__MACOSX/") || name.rsplit('/').next().is_some_and(|base| base.starts_with('.'));
+        if entry.is_dir() || hidden {
+            continue;
+        }
+        listing.push_str(&format!("- {name} ({} bytes)\n", entry.size()));
+        if contents.chars().count() >= MAX_TEXT_CHARS || entry.size() > MAX_FILE {
+            continue;
+        }
+        let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
+        if !(is_text_extension(&ext) || ext == "pdf" || ext == "docx") {
+            continue;
+        }
+        let mut data = Vec::new();
+        (&mut entry).take(MAX_FILE).read_to_end(&mut data)?;
+        let text = match ext.as_str() {
+            "pdf" => pdf_extract::extract_text_from_mem(&data).ok(),
+            "docx" => extract_docx(&data).ok(),
+            _ => String::from_utf8(data).ok(),
+        };
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            contents.push_str(&format!("\n=== {name} ===\n{text}\n"));
+        }
+    }
+    Ok(listing + &contents)
 }
 
 fn extract_docx(bytes: &[u8]) -> Result<String> {
@@ -465,6 +507,42 @@ pub fn excerpt(text: &str, query: &str, budget: usize) -> (String, bool) {
         .collect::<Vec<_>>()
         .join("\n\n");
     (result.chars().take(budget).collect(), true)
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::extract_zip;
+    use std::io::Write;
+
+    fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in files {
+            writer.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_zip_lists_its_files_and_gives_their_text() {
+        let bytes = archive(&[
+            ("site/index.html", b"<h1>Bonjour</h1>"),
+            ("site/logo.png", &[0x89, b'P', b'N', b'G']),
+            ("__MACOSX/site/._index.html", b"junk"),
+            ("site/.DS_Store", b"junk"),
+        ]);
+        let text = extract_zip(&bytes).unwrap();
+        assert!(text.contains("- site/index.html (16 bytes)"));
+        assert!(text.contains("- site/logo.png (4 bytes)"));
+        assert!(text.contains("=== site/index.html ===\n<h1>Bonjour</h1>"));
+        assert!(!text.contains("=== site/logo.png"));
+        assert!(!text.contains("junk"));
+    }
+
+    #[test]
+    fn a_damaged_zip_is_refused() {
+        assert!(extract_zip(b"not a zip").is_err());
+    }
 }
 
 #[cfg(test)]

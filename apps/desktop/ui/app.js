@@ -50,6 +50,8 @@ const dict = {
       other: ["outil", "outils"],
     },
     toolFailed: "échec",
+    dropHere: "Déposez vos fichiers pour les joindre",
+    dropFailed: "Impossible de joindre",
     allowOnce: "Autoriser une fois",
     allowChat: "Autoriser pour ce chat",
     deny: "Refuser",
@@ -116,6 +118,8 @@ const dict = {
       other: ["tool", "tools"],
     },
     toolFailed: "failed",
+    dropHere: "Drop your files to attach them",
+    dropFailed: "Could not attach",
     allowOnce: "Allow once",
     allowChat: "Allow for this chat",
     deny: "Deny",
@@ -1294,11 +1298,35 @@ function openSession(session) {
   render();
 }
 
+// Files dropped anywhere on the window join the message being written.
+function listenForDroppedFiles() {
+  const overlay = $(`<div class="drop-overlay" aria-hidden="true"><div class="drop-card">${icons.plus}<span></span></div></div>`);
+  document.body.append(overlay);
+  const show = (visible) => {
+    overlay.querySelector("span").textContent = t().dropHere;
+    overlay.classList.toggle("visible", visible);
+  };
+  const { listen } = window.__TAURI__.event;
+  listen("tauri://drag-enter", () => show(true));
+  listen("tauri://drag-leave", () => show(false));
+  listen("tauri://drag-drop", async (event) => {
+    show(false);
+    const paths = event.payload?.paths || [];
+    if (!paths.length) return;
+    const files = await invoke("import_dropped", { paths });
+    const failed = files.filter((file) => file.error);
+    state.attachments.push(...files.filter((file) => file.document).map((file) => file.document));
+    state.error = failed.map((file) => `${t().dropFailed} ${file.name} : ${file.error}`).join("\n");
+    render();
+  });
+}
+
 async function mainStart() {
   if (!window.__TAURI__) {
     document.getElementById("app").textContent = "Ouvre Velox dans sa fenêtre, pas dans un navigateur.";
     return;
   }
+  listenForDroppedFiles();
   await window.__TAURI__.event.listen("velox://agent", (event) => {
     const data = event.payload;
     if (data.type === "thinking_delta") state.thinking += data.text;

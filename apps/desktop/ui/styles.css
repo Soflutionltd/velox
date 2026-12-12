@@ -1001,6 +1001,7 @@ svg {
 
 .foot-error {
   color: var(--bad);
+  white-space: pre-line;
   font-size: 12px;
   padding: 0 6px;
 }
@@ -1536,4 +1537,34 @@ svg {
   margin: 0;
   border: 0;
   border-radius: 0;
+}
+
+/* Files dragged over the window */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.drop-overlay.visible { opacity: 1; }
+
+.drop-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 26px;
+  border: 2px dashed var(--line-strong);
+  border-radius: 16px;
+  background: var(--surface);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
 }

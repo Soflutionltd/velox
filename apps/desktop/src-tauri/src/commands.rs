@@ -725,6 +725,33 @@ pub async fn set_workspace(
     Ok(session)
 }
 
+/// One file dropped on the window: its document, or why it could not be read.
+#[derive(Serialize)]
+pub struct DroppedFile {
+    name: String,
+    document: Option<Document>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn import_dropped(paths: Vec<PathBuf>) -> Result<Vec<DroppedFile>, String> {
+    tokio::task::spawn_blocking(move || {
+        paths
+            .iter()
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                match documents::import_document(path) {
+                    Ok(document) => DroppedFile { name, document: Some(document), error: None },
+                    Err(error) => DroppedFile { name, document: None, error: Some(format!("{error:#}")) },
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(e)
+}
+
 #[tauri::command]
 pub async fn import_attachment(app: AppHandle) -> Result<Option<Document>, String> {
     let picked = tokio::task::spawn_blocking(move || {
