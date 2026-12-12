@@ -705,7 +705,7 @@ impl LinearAttnWeights {
             in_proj,
             prompt_proj,
             out_proj: LinearWeight::load(weights, config, &format!("{prefix}.out_proj"))?,
-            conv1d_weight: take_weight(weights, &format!("{prefix}.conv1d.weight"))?,
+            conv1d_weight: take_conv_weight(weights, &format!("{prefix}.conv1d.weight"))?,
             a_log,
             dt_bias,
             norm_weight: take_weight(weights, &format!("{prefix}.norm.weight"))?,
@@ -1373,6 +1373,16 @@ impl MtpWeights {
     }
 }
 
+/// A depthwise convolution as MLX lays it out, `(channels, kernel, 1)`. Some conversions keep
+/// the PyTorch order `(channels, 1, kernel)`; MLX's own loader turns those around too.
+fn take_conv_weight(weights: &HashMap<String, Array>, key: &str) -> Result<Array> {
+    let weight = take_weight(weights, key)?;
+    match weight.shape() {
+        [_, 1, kernel] if *kernel > 1 => Ok(weight.transpose_axes(&[0, 2, 1])?.contiguous()?),
+        _ => Ok(weight),
+    }
+}
+
 fn take_weight(weights: &HashMap<String, Array>, key: &str) -> Result<Array> {
     weights
         .get(key)
@@ -2006,7 +2016,7 @@ impl Qwen4Model {
             norm_key: ShiftedNorm::load(weights, &format!("{p}.norm_key"), Some(h))?,
             norm_query: ShiftedNorm::load(weights, &format!("{p}.norm_query"), Some(h))?,
             norm_conv: ShiftedNorm::load(weights, &format!("{p}.norm_conv"), Some(h))?,
-            conv1d_weight: take_weight(weights, &format!("{p}.conv1d.weight"))?,
+            conv1d_weight: take_conv_weight(weights, &format!("{p}.conv1d.weight"))?,
         }))
     }
 
@@ -4082,6 +4092,17 @@ fn serve_qwen4(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convolutions_saved_in_pytorch_order_are_turned_around() {
+        let torch = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[2, 1, 4]);
+        let mlx = torch.reshape(&[2, 4, 1]).unwrap();
+        let weights = HashMap::from([("torch".to_string(), torch), ("mlx".to_string(), mlx.clone())]);
+        let turned = take_conv_weight(&weights, "torch").unwrap();
+        assert_eq!(turned.shape(), &[2, 4, 1]);
+        assert_eq!(turned.as_slice::<f32>(), mlx.as_slice::<f32>());
+        assert_eq!(take_conv_weight(&weights, "mlx").unwrap().shape(), &[2, 4, 1]);
+    }
 
     #[test]
     fn prompt_stops_before_the_generation_header_and_the_last_token() {
