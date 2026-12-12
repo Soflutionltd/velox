@@ -58,6 +58,8 @@ pub struct AppState {
     pub approvals: Arc<StdMutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>>,
     pub approval_wait: Arc<StdMutex<HashMap<String, oneshot::Receiver<ApprovalDecision>>>>,
     pub early_decisions: Arc<StdMutex<HashMap<String, ApprovalDecision>>>,
+    /// The approval mode, read again at every tool call of a running answer.
+    pub approval_mode: velox_core::shell_policy::LiveMode,
     pub busy: Arc<AtomicBool>,
     pub active_abort: Arc<Mutex<Option<AbortHandle>>>,
     /// Set once the app tried to start the engine by itself, so "Stop" is respected.
@@ -915,7 +917,7 @@ pub async fn send_message(
         api_key,
         web_search_enabled: input.web_search_enabled,
         web_search: web_search_cfg,
-        shell_mode: cfg.approval_mode,
+        shell_mode: state.approval_mode.clone(),
     };
     let mut allowed: HashSet<String> = session.remembered_allowances();
     let approvals = state.approvals.clone();
@@ -1251,8 +1253,22 @@ pub async fn set_approval_mode(
 ) -> Result<velox_core::shell_policy::ShellMode, String> {
     let mut cfg = state.config.lock().await;
     cfg.approval_mode = mode;
+    state.approval_mode.set(mode);
     save_config(&state.config_dir, &cfg).map_err(e)?;
     Ok(mode)
+}
+
+/// Whether a request still needs the person in the current mode: the
+/// picker uses it to settle a request already on screen when the mode changes.
+#[tauri::command]
+pub async fn approval_still_needed(state: State<'_, AppState>, tool: String, command: Option<String>) -> Result<bool, String> {
+    use velox_core::shell_policy::{shell_verdict, ShellMode, ShellVerdict};
+    let mode = state.approval_mode.get();
+    Ok(match (tool.as_str(), command) {
+        ("run_shell", Some(command)) => shell_verdict(mode, &command) == ShellVerdict::Ask,
+        ("run_shell", None) => true,
+        _ => mode != ShellMode::AcceptAll,
+    })
 }
 
 /// Lets the agent write in the chosen folder without a review, or asks for one again.

@@ -1323,6 +1323,14 @@ function wire() {
   });
   document.getElementById("approval-mode")?.addEventListener("change", async (event) => {
     state.boot.config.approval_mode = await invoke("set_approval_mode", { mode: event.target.value });
+    const waiting = state.approval;
+    if (waiting) {
+      const needed = await invoke("approval_still_needed", { tool: waiting.tool, command: waiting.arguments?.command ?? null });
+      if (!needed && state.approval === waiting) {
+        await invoke("respond_approval", { id: waiting.id, decision: "allow_once" });
+        state.approval = null;
+      }
+    }
     render();
   });
   document.getElementById("direct-edits")?.addEventListener("click", async () => {

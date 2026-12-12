@@ -3,6 +3,8 @@
 //! or be steered by a page it read.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 /// How much the agent may do in the terminal without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -15,6 +17,43 @@ pub enum ShellMode {
     Auto,
     /// Commands run without asking, except the sensitive ones.
     AcceptAll,
+}
+
+impl ShellMode {
+    fn code(self) -> u8 {
+        match self {
+            ShellMode::Ask => 0,
+            ShellMode::Auto => 1,
+            ShellMode::AcceptAll => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            0 => ShellMode::Ask,
+            2 => ShellMode::AcceptAll,
+            _ => ShellMode::Auto,
+        }
+    }
+}
+
+/// The mode as it is right now, shared between the picker and a running
+/// answer: a change made while the agent works applies to its next command.
+#[derive(Debug, Clone)]
+pub struct LiveMode(Arc<AtomicU8>);
+
+impl LiveMode {
+    pub fn new(mode: ShellMode) -> Self {
+        Self(Arc::new(AtomicU8::new(mode.code())))
+    }
+
+    pub fn get(&self) -> ShellMode {
+        ShellMode::from_code(self.0.load(Ordering::SeqCst))
+    }
+
+    pub fn set(&self, mode: ShellMode) {
+        self.0.store(mode.code(), Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +183,14 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_changed_during_an_answer_is_seen_at_once() {
+        let live = LiveMode::new(ShellMode::Auto);
+        let seen_by_the_turn = live.clone();
+        live.set(ShellMode::AcceptAll);
+        assert_eq!(seen_by_the_turn.get(), ShellMode::AcceptAll);
+    }
+
+    #[test]
     fn ask_mode_asks_every_time() {
         assert_eq!(shell_verdict(ShellMode::Ask, "ls"), ShellVerdict::Ask);
     }
@@ -154,3 +201,4 @@ mod tests {
         assert_eq!(ShellMode::default(), ShellMode::Auto);
     }
 }
+

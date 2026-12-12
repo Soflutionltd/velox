@@ -133,7 +133,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::preset::AppPreset;
-use crate::shell_policy::{shell_verdict, ShellMode, ShellVerdict};
+use crate::shell_policy::{shell_verdict, LiveMode, ShellMode, ShellVerdict};
 use crate::compaction::{compact_messages, ChatTurnMessage};
 use crate::guard::{
     is_destructive_command, parse_tool_calls_from_text, split_thinking, CircuitBreaker,
@@ -238,7 +238,7 @@ pub struct TurnParams {
     /// Search provider settings (DuckDuckGo default, Brave, Tavily, or SearXNG).
     pub web_search: WebSearchConfig,
     /// How much the agent may do without asking (terminal, web, MCP tools that write).
-    pub shell_mode: ShellMode,
+    pub shell_mode: LiveMode,
 }
 
 pub struct TurnOutcome {
@@ -475,7 +475,7 @@ where
                     &tc.arguments,
                     validated_ws.as_deref(),
                     shell_dir.as_deref(),
-                    params.shell_mode,
+                    params.shell_mode.get(),
                     params.auto_apply_edits,
                     &params.web_search,
                     &params.mcp_config,
@@ -1310,7 +1310,7 @@ mod tests {
             api_key: None,
             web_search_enabled: false,
             web_search: WebSearchConfig::default(),
-            shell_mode: ShellMode::Ask,
+            shell_mode: LiveMode::new(ShellMode::Ask),
         };
         let mut allowed = HashSet::new();
         let err = run_agent_turn(

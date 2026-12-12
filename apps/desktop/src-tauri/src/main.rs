@@ -42,6 +42,7 @@ fn main() {
         && config.engine_mode == "auto"
         && commands::nothing_detected(&config);
 
+    let approval_mode = velox_core::shell_policy::LiveMode::new(config.approval_mode);
     let state = AppState {
         config_dir,
         data_dir,
@@ -52,6 +53,7 @@ fn main() {
         approvals: Arc::new(StdMutex::new(HashMap::new())),
         approval_wait: Arc::new(StdMutex::new(HashMap::new())),
         early_decisions: Arc::new(StdMutex::new(HashMap::new())),
+        approval_mode,
         busy: Arc::new(AtomicBool::new(false)),
         engine_autostarted: AtomicBool::new(false),
         active_abort: Arc::new(Mutex::new(None)),
@@ -100,6 +102,7 @@ fn main() {
             commands::save_mcp,
             commands::import_mcp_block,
             commands::set_approval_mode,
+            commands::approval_still_needed,
             commands::scan_other_apps_mcp,
             commands::import_other_apps_mcp,
             commands::remove_mcp,
