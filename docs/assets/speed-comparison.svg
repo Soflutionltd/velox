@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="330" viewBox="0 0 1440 330" role="img" aria-label="Qwen4 35B (Unbound, MLX 4-bit) on an M2 Max. Writing: Velox 78.5 tokens per second, oMLX 68.1. Reading an 8,000-token prompt: Velox 12.6 seconds, oMLX 14.7.">
+<title>Velox against oMLX, same model, same Mac</title>
+<defs><linearGradient id="flame" x2="100%" y2="0%"><stop offset="0%" stop-color="#ff3d1f"/><stop offset="100%" stop-color="#ffa21a"/></linearGradient></defs>
+<rect x="1" y="1" width="1438" height="328" rx="28" fill="#fffaf6" stroke="#f3d9c6" stroke-width="2"/>
+<text x="40" y="58" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="24" font-weight="800" fill="#17131a">Writing speed</text>
+<text x="40" y="84" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="15" font-weight="500" fill="#8a7a70">tokens per second, higher is better</text>
+<text x="40" y="134" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#3a2f2a">Velox</text>
+<rect x="160" y="112" width="440" height="32" rx="10" fill="url(#flame)"/>
+<text x="612" y="134" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#17131a">78.5</text>
+<text x="40" y="182" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#3a2f2a">oMLX</text>
+<rect x="160" y="160" width="382" height="32" rx="10" fill="#e7d8cd"/>
+<text x="554" y="182" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#17131a">68.1</text>
+<g transform="translate(720 0)">
+<text x="40" y="58" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="24" font-weight="800" fill="#17131a">Reading an 8,000-token prompt</text>
+<text x="40" y="84" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="15" font-weight="500" fill="#8a7a70">seconds, lower is better</text>
+<text x="40" y="134" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#3a2f2a">Velox</text>
+<rect x="160" y="112" width="376" height="32" rx="10" fill="url(#flame)"/>
+<text x="548" y="134" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#17131a">12.6 s</text>
+<text x="40" y="182" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="600" fill="#3a2f2a">oMLX</text>
+<rect x="160" y="160" width="440" height="32" rx="10" fill="#e7d8cd"/>
+<text x="612" y="182" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="17" font-weight="700" fill="#17131a">14.7 s</text>
+</g>
+<text x="40" y="268" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="15" font-weight="500" fill="#8a7a70">Same model file (Qwen4-35B-A3B Unbound, MLX 4-bit), same Mac (M2 Max, 96 GB), median of 3 runs, 12 Dec 2026.</text>
+<text x="40" y="294" font-family="Inter, 'SF Pro Text', -apple-system, Helvetica, Arial, sans-serif" font-size="15" font-weight="500" fill="#8a7a70">Memory: Velox 31 GB, oMLX 32 GB. Reproduce with bench/speed.py.</text>
+</svg>

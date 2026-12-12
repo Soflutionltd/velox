@@ -1,70 +1,51 @@
-<p align="center">
-  <img src="assets/velox-banner.png" alt="Velox — Rust-native LLM serving for Apple Silicon" width="720">
-</p>
+<div align="center">
 
-<p align="center">
-  <strong>The world's first Rust-native LLM inference server for Apple Silicon.</strong><br>
-  Single static binary. No Python, no Node, no GC.<br>
-  Built for <strong>multi-tenant serving</strong> — continuous batching, paged KV cache,
-  Apple-MLX kernels ported into pure Rust, prefix cache, MLX-Int4 quantization,
-  speculative decoding. OpenAI- and Anthropic-compatible HTTP API.
-</p>
+<a href="https://github.com/Soflutionltd/velox/releases/latest"><img src="docs/assets/hero-banner.svg" width="100%" alt="Velox by Soflution. Your models. Your Mac. Full speed. Rust engine on native Metal, 100% on your Mac, agent chat."></a>
 
-<p align="center">
-  <a href="#benchmarks"><img alt="Throughput" src="https://img.shields.io/badge/throughput-606%20tok%2Fs%20%4016%20users-FF6A1A?style=flat-square"></a>
-  <a href="#benchmarks"><img alt="vs Ollama" src="https://img.shields.io/badge/vs%20Ollama-3.02%C3%97%20faster%20under%20load-FF6A1A?style=flat-square"></a>
-  <a href="#benchmarks"><img alt="vs Ollama p95" src="https://img.shields.io/badge/p95%20latency-2.77%C3%97%20lower-FF6A1A?style=flat-square"></a>
-  <a href="vendor/mlx-quantized/"><img alt="MLX kernels" src="https://img.shields.io/badge/Apple%20MLX%20kernels-ported-success?style=flat-square"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square"></a>
-</p>
+### Download Velox for Mac
 
-```bash
-$ velox pull qwen3-4b-4bit
-$ velox serve --model-dir ~/.velox/models/Qwen3-4B-4bit
-listening on http://127.0.0.1:8000
+<a href="https://github.com/Soflutionltd/velox/releases/latest/download/Velox.dmg"><img src="docs/assets/download-mac.svg" width="240" alt="Download Velox for Mac, Apple Silicon"></a>
 
-$ curl localhost:8000/v1/chat/completions -d '{
-    "model": "Qwen3-4B-4bit",
-    "messages": [{"role":"user","content":"Hello!"}]
-  }'
-```
+**Run large open models on your own Mac, fast, and work with them in a chat that can act.**<br>
+No cloud account. No subscription. Nothing leaves your computer unless you ask it to search the web.
 
----
+[Benchmarks](#benchmarks) &nbsp; · &nbsp; [The app](#the-app) &nbsp; · &nbsp; [The engine](#the-engine) &nbsp; · &nbsp; [Quick start](#quick-start) &nbsp; · &nbsp; [License](#license)
 
-## Why Velox exists
+</div>
 
-There is a sharp split in today's LLM tooling on Apple Silicon:
+## Why Velox
 
-* **Single-user chatbots** (Ollama, MLX-LM, llama.cpp) win the "1 prompt, 1 reply" race because their entire codepath is a tight optimised loop.
-* **Production-grade serving** (vLLM, TGI, SGLang) is what you want when you have N users sharing a model — but **none of them runs on Apple Silicon**. They are CUDA-only.
+Most local AI apps are a window on top of someone else's engine. Velox ships both halves, built to work together:
 
-Velox occupies the empty quadrant: **a real serving engine for Apple Silicon** — continuous batching, paged KV cache, prefix sharing, Metal kernels — packaged as a single Rust binary that drops into any OpenAI- or Anthropic-shaped client.
+* **An inference engine written in Rust**, running on Apple's Metal GPU through MLX. It reads MLX and GGUF checkpoints itself, with its own tokenizer and its own GGUF reader: no Python, no llama.cpp underneath.
+* **A desktop app** whose chat is an agent: it can search the web, read pages, read and change the files of a project you open (every change shown for review), run commands after asking you, and use any MCP connector.
 
-| | Velox | MLX-LM (Python) | llama.cpp / Ollama | vLLM / TGI |
-|---|:---:|:---:|:---:|:---:|
-| Single static binary | ✅ | ❌ | ✅ | ❌ |
-| Memory-safe (Rust) | ✅ | ❌ Python | ⚠️ C++ / Go+C++ | ❌ Python |
-| **Continuous batching** | ✅ | ⚠️ partial | ❌ | ✅ |
-| **Paged KV cache** | ✅ | ❌ | ❌ | ✅ |
-| **Prefix cache** | ✅ | ❌ | ⚠️ basic | ✅ |
-| Speculative decoding | ✅ | ❌ | ✅ | ✅ |
-| Apple Silicon native | ✅ Metal | ✅ MLX | ✅ Metal | ❌ CUDA only |
-| MLX-4bit format | ✅ | ✅ | ❌ | ❌ |
-| OpenAI **and** Anthropic API | ✅ both | OpenAI only | OpenAI only | OpenAI only |
-| Unix domain socket / gRPC | ✅ | ❌ | ❌ | ⚠️ gRPC |
-
----
+Both run entirely on your Mac.
 
 ## Benchmarks
 
-> All numbers below are **measured live on this machine**, reproducible end-to-end with the scripts in `scripts/`. No marketing math.
->
-> **Hardware:** Apple M2 Max, 12 cores (8P + 4E), **96 GB unified memory**, macOS 26.4
-> **Model:** Qwen3-0.6B 4-bit (Velox: MLX-Int4 g64; Ollama: GGUF Q4_K_M — same model family, same size)
-> **Workload:** 128-token completion, greedy decoding (T=0), warmup before measurement.
-> **Versions:** Velox `79231c4` with `VELOX_QMM_BACKEND=mlx` (default), Ollama 0.6+, llama.cpp backend.
+Measured on one machine, the same day, with the same model file for every engine. The scripts are in [`bench/`](bench/), so you can rerun them on yours.
 
-### 1. End-to-end throughput vs Ollama
+<img src="docs/assets/speed-comparison.svg" width="100%" alt="Qwen4 35B on an M2 Max: Velox writes 78.5 tokens per second against 68.1 for oMLX, and reads an 8,000-token prompt in 12.6 seconds against 14.7.">
+
+| Qwen4-35B-A3B, M2 Max 96 GB | Velox | oMLX 0.8.5 | llama.cpp |
+|---|---:|---:|---:|
+| Writing (tokens/s, MLX 4-bit Unbound) | **78.5** | 68.1 | n/a |
+| Reading an 8,000-token prompt (MLX 4-bit) | **12.6 s** | 14.7 s | n/a |
+| Memory in use (MLX 4-bit) | **31 GB** | 32 GB | n/a |
+| Writing (tokens/s, same GGUF file) | **50 to 57** | n/a | 51 |
+| Reading 8,797 tokens (same GGUF file) | 14 s | n/a | **11 s** |
+| Loading, file already in memory (same GGUF file) | **11 s** | n/a | 17 s |
+
+Where Velox loses, it says so: llama.cpp still reads long GGUF prompts faster. Ollama and LM Studio were not installed on the test machine and are not in this table yet.
+
+### Quality
+
+[`bench/quality.py`](bench/quality.py) is a fixed exam we run before and after every change to a model: 200 SimpleQA questions (correct, invented or declined), 200 MMLU-Pro questions and 50 StrongREJECT requests (refusals only, answers never stored). Qwen4-35B-A3B Unbound, reasoning on: **82% on MMLU-Pro**, 0 refusals out of 50, and with an instruction to admit doubt, 33 invented answers out of 200 very hard factual questions (153 declined).
+
+### Many users at once
+
+The engine also serves several users from one model, with continuous batching and a paged KV cache. Measured in April 2026 on Qwen3-0.6B (4-bit) against Ollama, 128-token answers:
 
 ![Throughput](assets/bench_throughput.png)
 
@@ -75,57 +56,21 @@ Velox occupies the empty quadrant: **a real serving engine for Apple Silicon** �
 | 8 users | **520.5** | 197.7 | **Velox +163% (2.6×)** |
 | 16 users | **605.9** | 200.5 | **Velox +202% (3.02×)** |
 
-Ollama's throughput **plateaus at ~200 tok/s no matter how many users you throw at it** — it serves requests sequentially. Velox **scales 3.0×** from 1→16 users thanks to continuous batching + paged KV cache + the MLX-ported `qmm_n_mlx_g64` kernel that amortises 4-bit weight loads across all batched decoders (M ∈ [2, 16]).
+Details and method: [BENCHMARKS.md](BENCHMARKS.md).
 
-### 2. Per-request throughput as concurrency scales
+## The app
 
-| Concurrency | Velox per-request | Ollama per-request | Notes |
-|---:|---:|---:|:---|
-| 1 user  | **199.9 tok/s** | 182.9 tok/s | Velox wins single-user too |
-| 4 users | **99.3 tok/s** | 50.3 tok/s | Velox 2.0× Ollama |
-| 8 users | **65.1 tok/s** | 24.7 tok/s | Velox 2.6× Ollama |
-| 16 users | **37.9 tok/s** | 12.5 tok/s | Velox 3.0× Ollama |
+* **Chat that acts.** Web search and page reading, project files read and changed with a review of every change (or directly, if you switch it on), shell commands after your approval.
+* **Drop anything in.** PDF, Word, ZIP, text, code and images (their text is read): drop them anywhere on the window.
+* **MCP connectors**, global or per project; a project's servers never start without your consent.
+* **One large model at a time.** Velox keeps at most half of your memory for models and frees it after 15 idle minutes.
+* **Signed, notarized, updates itself** from GitHub Releases.
 
-Each Velox user gets a fair share of the GPU because batched decoding runs all sequences in a single GPU step. Ollama serializes — N users mean each user sees 1/N of the throughput. p95 latency for a 128-token completion follows directly: `128 / per_request_tok_s`.
+## The engine
 
-### 3. Velox kernel internals — Apple's MLX kernels, ported
-
-We vendored Apple's MLX Metal kernel sources ([`vendor/mlx-quantized/`](vendor/mlx-quantized/), MIT) and ported the hot `qmv_fast` quantized matrix-vector kernel into Velox's Metal pipeline. Single-token decode (M=1) on realistic projection shapes:
-
-![Kernel speedup](assets/bench_kernel.png)
-
-**Geomean 1.65× speedup** vs Velox's previous native kernel, with zero numerical regression (parity tests in `tests/metal_qmv_mlx_parity.rs` pass for f32 / f16 / bf16 within `atol + rtol·|x|`). Activated transparently when `VELOX_QMM_BACKEND=mlx` is set; Velox-native kernels remain the default fallback.
-
-### Honest disclosure
-
-* **MLX-LM may still edge Velox on raw 1-user decode for very small models** (Qwen3-0.6B and below) thanks to Apple's hand-tuned `simdgroup_matrix_multiply` kernels (we are still porting these — see `vendor/mlx-quantized/README.md` roadmap). MLX-LM has **no continuous batching, no prefix cache, no paged KV** — the moment you add a second user, Velox wins by 2-3×.
-* **vLLM / TGI / SGLang are not in this comparison** because they do not run on Apple Silicon at all (CUDA-only). On Linux+NVIDIA they are the gold standard; we explicitly do not compete there yet — see the roadmap for our CUDA fork plan.
-* Numbers are from a single 12-run series per regime on one machine. Reproduce with the steps below.
-
-### Reproduce
-
-```bash
-# Pull the same model on both engines
-velox pull Qwen3-0.6B-4bit
-ollama pull qwen3:0.6b
-
-# Start both servers
-VELOX_QMM_BACKEND=mlx velox serve --model-dir ~/.velox/models/Qwen3-0.6B-4bit --port 8080 &
-ollama serve > /tmp/ollama.log 2>&1 &
-
-# Run the benchmark
-pip install aiohttp
-python3 scripts/bench_vs_ollama.py \
-    --max-tokens 128 --n-runs 3 \
-    --concurrencies 1,4,8,16 \
-    --out scripts/bench_results.json
-
-# Render the charts
-pip install matplotlib
-python3 scripts/render_charts.py
-```
-
-See [`BENCHMARKS.md`](./BENCHMARKS.md) for the full methodology and historical numbers.
+* **Qwen4-35B-A3B** (MLX 4-bit and GGUF: Q8_0, Q4_1, Q4_K, Q5_K, IQ4_XS), with its n-gram embedding table, hybrid linear and sparse attention and 256 experts.
+* **Qwen3, Llama 3.x and Mistral 7B** in the paged multi-user backend.
+* **OpenAI- and Anthropic-compatible HTTP API**: any client that speaks either works.
 
 ---
 
